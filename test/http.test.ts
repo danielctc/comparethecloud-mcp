@@ -1,13 +1,14 @@
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { Effect } from 'effect';
 import worker from '../src/index';
-import { hashKey, type KeyRecord } from '../src/core/keys';
+import { hashKey, resetLegacyKeyCache, type KeyRecord } from '../src/core/keys';
 import { createExecutionContext, mockEnv } from './helpers';
 
 const origin = 'https://mcp.comparethecloud.net';
 const record: KeyRecord = { name: 'Test Person', email: 'person@example.test', org: '', use: 'A research assistant',
   createdAt: '2026-11-06T12:00:00.000Z', tier: 'registered', status: 'active' };
 const request = (path: string, init?: RequestInit) => new Request(`${origin}${path}`, init);
+beforeEach(() => resetLegacyKeyCache());
 afterEach(() => vi.unstubAllGlobals());
 it('returns health, discovery and a JSON 404', async () => {
   const { env } = mockEnv();
@@ -51,13 +52,20 @@ it('limits registered callers per email, not per key, and returns the higher pol
   const response = await worker.fetch(request('/mcp', { headers: { Authorization: `Bearer ${key}` } }), env, createExecutionContext());
   expect(response.status).toBe(429); expect(response.headers.get('X-CTC-Tier')).toBe('registered');
   expect(response.headers.get('X-RateLimit-Policy')).toBe('600;w=60');
-  expect(env.RL_KEY.limit).toHaveBeenCalledWith({ key: `k:${identity}` }); expect(env.RL_ANON.limit).not.toHaveBeenCalled();
+  expect(env.RL_KEY.limit).toHaveBeenCalledWith({ key: `k:${identity}` });
+  expect(env.RL_ANON.limit).toHaveBeenCalledWith({ key: 'key:ip:unknown' });
 });
-it.each(['Basic abc', 'Bearer bad', '', `Bearer ctc_${'a'.repeat(40)}`])('rejects malformed or unknown authorisation', async authorization => {
-  const { env } = mockEnv();
+it.each(['Basic abc', 'Bearer bad', ''])('rejects malformed authorisation without spending a limiter or KV read', async authorization => {
+  const { env, get } = mockEnv();
   const response = await worker.fetch(request('/mcp', { headers: { Authorization: authorization } }), env, createExecutionContext());
   expect(response.status).toBe(401); expect(await response.json()).toEqual({ error: 'invalid_key', register: `${origin}/register` });
-  expect(env.RL_KEY.limit).not.toHaveBeenCalled(); expect(env.RL_ANON.limit).not.toHaveBeenCalled();
+  expect(env.RL_KEY.limit).not.toHaveBeenCalled(); expect(env.RL_ANON.limit).not.toHaveBeenCalled(); expect(get).not.toHaveBeenCalled();
+});
+it('rejects an unknown legacy key after metering the address lookup miss', async () => {
+  const { env } = mockEnv();
+  const response = await worker.fetch(request('/mcp', { headers: { Authorization: `Bearer ctc_${'a'.repeat(40)}` } }), env, createExecutionContext());
+  expect(response.status).toBe(401); expect(await response.json()).toEqual({ error: 'invalid_key', register: `${origin}/register` });
+  expect(env.RL_KEY.limit).not.toHaveBeenCalled(); expect(env.RL_ANON.limit).toHaveBeenCalledWith({ key: 'key:ip:unknown' });
 });
 it.each(['revoked', 'corrupt'])('rejects a %s key record', async state => {
   const { env, values } = mockEnv(); const key = `ctc_${'a'.repeat(40)}`; const hash = await Effect.runPromise(hashKey(key));
