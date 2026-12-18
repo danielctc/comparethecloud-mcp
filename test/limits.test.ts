@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { Effect } from 'effect';
 import worker from '../src/index';
-import { hashKey, type KeyRecord } from '../src/core/keys';
+import { hashKey, resetLegacyKeyCache, type KeyRecord } from '../src/core/keys';
 import { CONSULTANT_URL, CONTACT_URL } from '../src/core/limits';
 import { resetConnectorCache } from '../src/core/connectors';
 import { createExecutionContext, mockEnv, quotaNamespace } from './helpers';
@@ -45,7 +45,7 @@ const refusalOf = async (response: Response) => {
   return { ...body.error.data, message: body.error.message, id: body.id, batch: Array.isArray(parsed) ? parsed.length : 0 };
 };
 
-beforeEach(() => { vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(new Date('2026-11-13T18:00:00Z')); vi.stubGlobal('fetch', upstream); resetConnectorCache(); });
+beforeEach(() => { vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(new Date('2026-11-13T18:00:00Z')); vi.stubGlobal('fetch', upstream); resetConnectorCache(); resetLegacyKeyCache(); });
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 it('refuses the 31st provider profile of the day with 429, Retry-After and the consultant link', async () => {
@@ -261,4 +261,78 @@ it('keeps the profile charge for a lookup that came back not found', async () =>
   const { send, quota } = setup();
   await send(post(message('get_provider', { slug: 'missing' })));
   expect(quota.objects.get('ip:192.0.2.20')!.storage.data.get('state')).toMatchObject({ providerProfiles: 1, misses: [Date.parse('2026-11-13T18:00:00Z')] });
+});
+
+it('throttles random ctc_ key sprays with 429 before any KV read', async () => {
+  const { env, get, send } = setup();
+  vi.mocked(env.RL_ANON.limit).mockResolvedValue({ success: false });
+  const forged = `ctc_${'z'.repeat(40)}`;
+  const response = await send(post({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }, { Authorization: `Bearer ${forged}` }));
+  expect(response.status).toBe(429);
+  expect(response.headers.get('Retry-After')).toBe('60');
+  expect(await response.json()).toEqual({ error: 'rate_limited', retry_after: 60, register: `${origin}/register`, contact: CONTACT_URL });
+  expect(env.RL_ANON.limit).toHaveBeenCalledWith({ key: 'key:ip:192.0.2.20' });
+  expect(env.RL_KEY.limit).not.toHaveBeenCalled();
+  expect(get).not.toHaveBeenCalled();
+});
+
+it('refuses a banned IP sending a forged ctc_ key with 403 before reading the key record', async () => {
+  const { env, values, get, send } = setup();
+  values.set('deny:ip:192.0.2.20', 'abuse report 18 December 2026');
+  const forged = `ctc_${'y'.repeat(40)}`;
+  const response = await send(post({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }, { Authorization: `Bearer ${forged}` }));
+  expect(response.status).toBe(403);
+  expect(await response.json()).toEqual({ error: 'denied', contact: CONTACT_URL });
+  expect(env.RL_ANON.limit).toHaveBeenCalledWith({ key: 'key:ip:192.0.2.20' });
+  expect(env.RL_KEY.limit).not.toHaveBeenCalled();
+  const readKeys = get.mock.calls.map(([kvKey]) => kvKey);
+  expect(readKeys).toEqual(['deny:ip:192.0.2.20']);
+});
+
+it('caches valid legacy keys so active holders keep RL_KEY limits without repeated KV or address limiter hits', async () => {
+  const { env, values, get, send } = setup();
+  const hash = await Effect.runPromise(hashKey(key));
+  const identity = await Effect.runPromise(hashKey(record.email));
+  values.set(`key:${hash}`, JSON.stringify(record));
+  const keyed = { Authorization: `Bearer ${key}` };
+
+  expect((await send(post({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }, keyed))).status).toBe(200);
+  // Initial miss checks deny:ip once, reads key once, and checks deny:k once (no duplicate deny:ip read, no extra read in recheck).
+  expect(get.mock.calls.map(([kvKey]) => kvKey)).toEqual(['deny:ip:192.0.2.20', `key:${hash}`, `deny:k:${identity}`]);
+  expect(env.RL_ANON.limit).toHaveBeenCalledTimes(1);
+  expect(env.RL_ANON.limit).toHaveBeenCalledWith({ key: 'key:ip:192.0.2.20' });
+  expect(env.RL_KEY.limit).toHaveBeenCalledTimes(1);
+  expect(env.RL_KEY.limit).toHaveBeenCalledWith({ key: `k:${identity}` });
+
+  // Subsequent requests within 59s hit the per-isolate cache: no address limiter spend and no key: KV read.
+  get.mockClear();
+  expect((await send(post({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }, keyed))).status).toBe(200);
+  expect(env.RL_ANON.limit).toHaveBeenCalledTimes(1);
+  expect(env.RL_KEY.limit).toHaveBeenCalledTimes(2);
+  expect(get.mock.calls.map(([kvKey]) => kvKey)).toEqual([`deny:k:${identity}`, 'deny:ip:192.0.2.20']);
+
+  // After 59 seconds the cache expires, so a revocation takes effect within a minute.
+  values.set(`key:${hash}`, JSON.stringify({ ...record, status: 'revoked' }));
+  vi.advanceTimersByTime(59_000);
+  expect((await send(post({ jsonrpc: '2.0', id: 3, method: 'tools/list', params: {} }, keyed))).status).toBe(401);
+});
+
+it('re-checks the address deny list in authorise when the pre-read deny check fails transiently', async () => {
+  const { values, get, send } = setup();
+  const hash = await Effect.runPromise(hashKey(key));
+  values.set(`key:${hash}`, JSON.stringify(record));
+  values.set('deny:ip:192.0.2.20', 'banned');
+  const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+  let firstDeny = true;
+  get.mockImplementation(async (kvKey: string) => {
+    if (kvKey === 'deny:ip:192.0.2.20' && firstDeny) {
+      firstDeny = false;
+      throw new Error('transient KV error');
+    }
+    return values.get(kvKey) ?? null;
+  });
+  const response = await send(post(message('search_providers', { q: 'cloud' }), { Authorization: `Bearer ${key}` }));
+  expect(response.status).toBe(403);
+  expect(await response.json()).toEqual({ error: 'denied', contact: CONTACT_URL });
+  expect(error).toHaveBeenCalledWith('deny_list_unavailable');
 });

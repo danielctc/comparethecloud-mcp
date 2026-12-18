@@ -1,4 +1,4 @@
-import { Effect, Schema } from 'effect';
+import { Clock, Effect, Schema } from 'effect';
 import type { Env, Caller } from '../env';
 import { anonymousBucket, inRanges, type Cidr } from './ip';
 import { QUOTAS, type LimitProfile } from './limits';
@@ -58,8 +58,26 @@ const denied = (env: Env, buckets: readonly string[]) => Effect.forEach(
   Effect.map(entries => entries.some(entry => entry !== null)),
   Effect.catchTag('StorageError', () => Effect.sync(() => { console.error('deny_list_unavailable'); return 'unknown' as const; })),
 );
+/** Under 60 seconds, matching OAuth introspection caching so a revoked key is refused within a minute. */
+const LEGACY_KEY_CACHE_MS = 59_000;
+const MAX_CACHED_KEYS = 5_000;
+type LegacyKeyCache = Map<string, { bucket: string | null; until: number }>;
+const legacyKeyCache: LegacyKeyCache = new Map();
+/** Tests start each case with an empty isolate. */
+export const resetLegacyKeyCache = () => { legacyKeyCache.clear(); };
+const rememberLegacyKey = (hash: string, bucket: string | null, now: number) => {
+  if (legacyKeyCache.size >= MAX_CACHED_KEYS) {
+    for (const [stale, entry] of legacyKeyCache) if (entry.until <= now) legacyKeyCache.delete(stale);
+    if (legacyKeyCache.size >= MAX_CACHED_KEYS) legacyKeyCache.delete(legacyKeyCache.keys().next().value ?? '');
+  }
+  legacyKeyCache.delete(hash);
+  legacyKeyCache.set(hash, { bucket, until: now + LEGACY_KEY_CACHE_MS });
+};
+
 /** A credential's quota bucket, or why it gets none. The quota belongs to the person, not the key. */
-type Credential = { bucket: string } | { status: 401 | 403 | 429; error: 'invalid_key' | 'insufficient_scope' | 'rate_limited' };
+type Credential =
+  | { bucket: string; addressChecked?: true }
+  | { status: 401 | 403 | 429; error: 'invalid_key' | 'insufficient_scope' | 'denied' | 'rate_limited' };
 const invalid: Credential = { status: 401, error: 'invalid_key' };
 const credentialBucket = Effect.fnUntraced(function* (env: Env, header: string, address: string, addressLimits: LimitProfile): Effect.fn.Return<Credential, StorageError | AuthUnavailable> {
   const match = /^Bearer (ctc_[A-Za-z0-9]{40})$/i.exec(header);
@@ -76,11 +94,21 @@ const credentialBucket = Effect.fnUntraced(function* (env: Env, header: string, 
     );
   }
   if (!match || !match[1].startsWith('ctc_')) return invalid;
-  const record = yield* readKey(env, yield* hashKey(match[1]));
-  if (!record || record.status !== 'active') return invalid;
+  const hash = yield* hashKey(match[1]);
+  const now = yield* Clock.currentTimeMillis;
+  const cached = legacyKeyCache.get(hash);
+  if (cached && cached.until > now) return cached.bucket !== null ? { bucket: cached.bucket } : invalid;
+  const rate = yield* storage(() => env[QUOTAS[addressLimits].binding].limit({ key: `key:${address}` }));
+  if (!rate.success) return { status: 429, error: 'rate_limited' };
+  const addressDenied = yield* denied(env, [address]);
+  if (addressDenied === true) return { status: 403, error: 'denied' };
+  const record = yield* readKey(env, hash);
   // Re-registering mints another key but no extra allowance. The bucket keeps the `k:` prefix: www accepts
   // `k:` and `ip:` forwarded caller keys (`u:` once W1 ships).
-  return { bucket: `k:${yield* hashKey(record.email.trim().toLowerCase())}` };
+  const bucket = record && record.status === 'active' ? `k:${yield* hashKey(record.email.trim().toLowerCase())}` : null;
+  rememberLegacyKey(hash, bucket, now);
+  if (bucket === null) return invalid;
+  return addressDenied === false ? { bucket, addressChecked: true } : { bucket };
 });
 /** The address bucket: an IPv4 address or an IPv6 /64. A published connector address keeps it as its bucket but
  *  gets the connector limits, because many people share it. */
@@ -94,17 +122,19 @@ export const authorise = Effect.fn('authorise')(function* (request: Request, env
   const caller: Caller = header !== null
     ? { tier: 'registered', limits: 'registered', bucket: '' }
     : { tier: 'anonymous', limits: addressLimits, bucket: address };
+  let addressChecked = false;
   if (header !== null) {
     const credential = yield* credentialBucket(env, header, address, addressLimits);
     if ('status' in credential) return { caller, ...credential };
     caller.bucket = credential.bucket;
+    addressChecked = credential.addressChecked === true;
   }
   // The limiter runs first because it is the cheaper check: a flood is cut off at the minute rate without a
   // KV read per request. The address deny entry also covers keyed callers.
   const limiter = env[QUOTAS[caller.limits].binding];
   const rate = yield* storage(() => limiter.limit({ key: caller.bucket }));
   if (!rate.success) return { caller, status: 429, error: 'rate_limited' };
-  const deny = yield* denied(env, [caller.bucket, address]);
+  const deny = yield* denied(env, addressChecked ? [caller.bucket] : [caller.bucket, address]);
   if (deny === true) return { caller, status: 403, error: 'denied' };
   return deny === 'unknown' ? { caller, status: 200, denyListUnchecked: true } : { caller, status: 200 };
 });

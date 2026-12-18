@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import worker from '../src/index';
+import { resetLegacyKeyCache } from '../src/core/keys';
 import { resetOAuthCaches } from '../src/core/oauth';
 import { CLIENT, dashboardKey, ISSUER, RESOURCE, routeFetch, testAuthServer, USERINFO, type Introspected, type TestAuthServer } from './auth-server';
 import { createExecutionContext, mockEnv } from './helpers';
@@ -44,6 +45,7 @@ const sha256Hex = async (text: string) => Buffer.from(await crypto.subtle.digest
 
 beforeEach(async () => {
   resetOAuthCaches();
+  resetLegacyKeyCache();
   server = await testAuthServer();
   vi.stubGlobal('fetch', routeFetch(server, upstream));
 });
