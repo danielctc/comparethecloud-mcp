@@ -75,7 +75,7 @@ class IntrospectionFailed extends Schema.TaggedError<IntrospectionFailed>()('Int
 export type Admit = Effect.Effect<boolean, unknown>;
 /** Where a credential's cache misses are metered: per address for anything any string can reach, per user for a
  *  JWT, which only gets as far as introspection once its signature holds. */
-export interface Meters { address: Admit; user: (sub: string) => Admit; jwks?: Effect.Effect<void, AddressDenied> }
+export interface Meters { address: Admit; user: (sub: string) => Admit; jwks?: Admit }
 
 /** Whose credential this is, or why it gets nothing: invalid is a 401, insufficient scope a 403. */
 export type Verdict = { kind: 'user'; sub: string } | { kind: 'invalid' } | { kind: 'insufficient_scope' };
@@ -176,7 +176,7 @@ const awaitLoad = Effect.fnUntraced(function* () {
   jwksWaiters += 1;
   return yield* pollLoad(now).pipe(Effect.ensuring(Effect.sync(() => { if (loadingUntil === claim) jwksWaiters -= 1; })));
 });
-const loadJwks = Effect.fnUntraced(function* (force: boolean, admitJwks?: Effect.Effect<void, AddressDenied>) {
+const loadJwks = Effect.fnUntraced(function* (force: boolean, admitJwks?: Admit) {
   const canFetch = (now: number, forced: boolean) =>
     !(now < loadingUntil || (forced ? now - lastForcedAt < JWKS_FORCED_COOLDOWN_MS || now < retryAt : now < refreshAt));
   let now = yield* awaitLoad();
@@ -185,7 +185,9 @@ const loadJwks = Effect.fnUntraced(function* (force: boolean, admitJwks?: Effect
   let forced = force && jwks !== undefined;
   if (!canFetch(now, forced)) return forced || !jwks ? yield* new AuthUnavailable({}) : jwks;
   if (admitJwks) {
-    yield* admitJwks;
+    if (!(yield* admitJwks.pipe(Effect.mapError(cause => cause instanceof AddressDenied ? cause : new AuthUnavailable({}))))) {
+      return yield* new IntrospectionThrottled({});
+    }
     // Another request may have claimed the fetch while admitJwks ran; re-check before claiming.
     now = yield* awaitLoad();
     forced = force && jwks !== undefined;
@@ -256,7 +258,7 @@ const introspect = Effect.fnUntraced(function* (env: Env, token: string, options
 
 /** The local half of a JWT check: signature against the JWKS, issuer, audience, typ, expiry. None means the
  *  token is bad (401); AuthUnavailable means there were no keys to check it against (503). */
-const verifyLocally = Effect.fnUntraced(function* (env: Env, token: string, admitJwks?: Effect.Effect<void, AddressDenied>): Effect.fn.Return<Option.Option<Claims>, AuthUnavailable | AddressDenied> {
+const verifyLocally = Effect.fnUntraced(function* (env: Env, token: string, admitJwks?: Admit): Effect.fn.Return<Option.Option<Claims>, AuthUnavailable | IntrospectionThrottled | AddressDenied> {
   // A token whose header is unreadable or names an algorithm this server never accepts is refused before any
   // key is fetched.
   const header = Option.liftThrowable(decodeProtectedHeader)(token);
@@ -277,7 +279,7 @@ const verifyLocally = Effect.fnUntraced(function* (env: Env, token: string, admi
     // A payload whose claims have the wrong types is as bad as a bad signature.
     Effect.map(result => decodeClaims(result.payload)),
     // Only a missing key set is ctc-auth's fault; every other failure is the token's.
-    Effect.catch(cause => cause instanceof AuthUnavailable || cause instanceof AddressDenied ? Effect.fail(cause) : Effect.succeed(Option.none<Claims>())),
+    Effect.catch(cause => cause instanceof AuthUnavailable || cause instanceof IntrospectionThrottled || cause instanceof AddressDenied ? Effect.fail(cause) : Effect.succeed(Option.none<Claims>())),
   );
 });
 

@@ -124,7 +124,8 @@ describe('/auth/mcp', () => {
     const anonymous = await (await call(setup().env, '/mcp', { body: listTools })).text();
     expect(tools).toBe(anonymous);
     expect(new Set(rlKeys(env))).toEqual(new Set(['u:user_123']));
-    expect(env.RL_ANON.limit).not.toHaveBeenCalled();
+    // Only the cold JWKS fetch is metered per address; warm signed-in requests never touch RL_ANON.
+    expect(vi.mocked(env.RL_ANON.limit).mock.calls).toEqual([[{ key: 'jwks:ip:192.0.2.20' }]]);
   });
   it('forwards the u: bucket to www and spends the u: quota', async () => {
     const { env } = setup();
@@ -737,17 +738,66 @@ describe('IP deny list before OAuth and dashboard key verification', () => {
     expect(error).toHaveBeenCalledWith('deny_list_unavailable');
   });
 
-  it('checks deny:ip once on admission and never repeats it in recheck for requests with a body', async () => {
+  it('rate limits JWKS checks per address so a banned IP flooding forged tokens before keys load stops causing KV reads', async () => {
+    const { env, values, get } = setup();
+    values.set('deny:ip:192.0.2.20', 'abuse ban');
+    let jwksHits = 0;
+    vi.mocked(env.RL_ANON.limit).mockImplementation(async ({ key }) => {
+      if (key === 'jwks:ip:192.0.2.20') {
+        jwksHits += 1;
+        return { success: jwksHits <= 3 };
+      }
+      return { success: true };
+    });
+
+    for (let i = 0; i < 3; i += 1) {
+      const response = await call(env, '/auth/mcp', { token: await server.forge({ sub: `forged_${i}` }) });
+      expect(response.status).toBe(403);
+    }
+    expect(get).toHaveBeenCalledTimes(3);
+    get.mockClear();
+
+    for (let i = 3; i < 6; i += 1) {
+      const response = await call(env, '/auth/mcp', { token: await server.forge({ sub: `forged_${i}` }) });
+      expect(response.status).toBe(429);
+      expect(response.headers.get('Retry-After')).toBe('60');
+    }
+    expect(get).not.toHaveBeenCalled();
+    expect(authCalls()).toBe(0);
+    expect(server.jwksFetches).toBe(0);
+    expect(vi.mocked(env.RL_ANON.limit).mock.calls).toEqual(Array(6).fill([{ key: 'jwks:ip:192.0.2.20' }]));
+  });
+
+  it('checks deny:ip once on admission and never repeats it in recheck even when recheck misses both caches', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(new Date('2026-11-13T12:00:00Z'));
     const { env, get } = setup();
     const token = await server.mint();
-    expect((await call(env, '/auth/mcp', { token })).status).toBe(200);
-    // Cold miss: deny:ip once before JWKS/introspection, deny:u once in authorise, zero reads in recheck.
+    const bytes = new TextEncoder().encode(search);
+    let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
+    const body = new ReadableStream<Uint8Array>({ start(c) { controller = c; } });
+    controller?.enqueue(bytes.slice(0, 16));
+    const pending = worker.fetch(
+      new Request(`${origin}/auth/mcp`, { method: 'POST', headers: headersFor(token), body, duplex: 'half' } as RequestInit),
+      env, createExecutionContext(),
+    );
+    await settle();
+    // Admission ran cold JWKS + introspection: deny:ip once before JWKS/introspection, deny:u once in authorise.
     expect(get.mock.calls.map(([kvKey]) => kvKey)).toEqual(['deny:ip:192.0.2.20', 'deny:u:user_123']);
+    expect(server.jwksFetches).toBe(1);
+    expect(server.introspections).toHaveLength(1);
 
-    // Warm cache hit: authorise checks deny:u and deny:ip once after RL_KEY, zero reads in recheck.
+    // Expire both the JWKS refresh window (10m) and introspection cache (59s) while the body is still arriving.
     get.mockClear();
-    expect((await call(env, '/auth/mcp', { token })).status).toBe(200);
-    expect(get.mock.calls.map(([kvKey]) => kvKey)).toEqual(['deny:u:user_123', 'deny:ip:192.0.2.20']);
+    vi.setSystemTime(new Date('2026-11-13T12:11:00Z'));
+    controller?.enqueue(bytes.slice(16));
+    controller?.close();
+    const response = await pending;
+    expect(response.status).toBe(200);
+    await response.text();
+    // Recheck missed both caches and refreshed JWKS + introspected again, yet performed zero KV reads.
+    expect(server.jwksFetches).toBe(2);
+    expect(server.introspections).toHaveLength(2);
+    expect(get).not.toHaveBeenCalled();
   });
 });
 

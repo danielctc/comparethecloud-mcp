@@ -92,9 +92,9 @@ const credentialBucket = Effect.fnUntraced(function* (env: Env, header: string, 
     // An OAuth access token or a dashboard key, both vouched for by ctc-auth: the bucket is the user. Each
     // introspection cache miss costs ctc-auth a lookup, so misses are metered: per address, at the address's own
     // minute rate, for credentials any string can reach; per user for a JWT, whose signature already held.
-    // The IP deny list runs only after the rate limiter admits a cache miss (or before a JWKS fetch), so a flood
-    // is cut off before any KV read while banned addresses still cannot drive traffic to ctc-auth. If KV cannot
-    // be read, addressChecked stays false so authorise marks denyListUnchecked (keeping initialise/tools/list up
+    // The IP deny list runs only after the rate limiter admits a cache miss or a due JWKS fetch, so a flood is
+    // cut off before any KV read while banned addresses still cannot drive traffic to ctc-auth. If KV cannot be
+    // read, addressChecked stays false so authorise marks denyListUnchecked (keeping initialise/tools/list up
     // and refusing tool calls with 503).
     let addressChecked = false;
     const ensureAddressAllowed = Effect.gen(function* () {
@@ -109,7 +109,7 @@ const credentialBucket = Effect.fnUntraced(function* (env: Env, header: string, 
     const meters = {
       address: spend(env[QUOTAS[addressLimits].binding], `introspect:${address}`),
       user: (sub: string) => spend(env.RL_INTROSPECT, `u:${sub}`),
-      jwks: ensureAddressAllowed,
+      jwks: spend(env[QUOTAS[addressLimits].binding], `jwks:${address}`),
     };
     return yield* identifyBearer(env, header, meters).pipe(
       Effect.map((verdict): Credential => verdict.kind === 'user'
