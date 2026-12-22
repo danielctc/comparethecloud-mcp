@@ -58,6 +58,13 @@ const denied = (env: Env, buckets: readonly string[]) => Effect.forEach(
   Effect.map(entries => entries.some(entry => entry !== null)),
   Effect.catchTag('StorageError', () => Effect.sync(() => { console.error('deny_list_unavailable'); return 'unknown' as const; })),
 );
+export type IpDenyStatus = 'denied' | 'allowed' | 'unavailable';
+/** Check `deny:ip:<address>` in KV before expensive auth or registration work. */
+export const checkIpDenied = Effect.fn('checkIpDenied')(function* (env: Env, address: string): Effect.fn.Return<IpDenyStatus> {
+  const bucket = address.startsWith('ip:') ? address : `ip:${address}`;
+  const status = yield* denied(env, [bucket]);
+  return status === true ? 'denied' : status === false ? 'allowed' : 'unavailable';
+});
 /** Under 60 seconds, matching OAuth introspection caching so a revoked key is refused within a minute. */
 const LEGACY_KEY_CACHE_MS = 59_000;
 const MAX_CACHED_KEYS = 5_000;
@@ -82,13 +89,18 @@ const invalid: Credential = { status: 401, error: 'invalid_key' };
 const credentialBucket = Effect.fnUntraced(function* (env: Env, header: string, address: string, addressLimits: LimitProfile): Effect.fn.Return<Credential, StorageError | AuthUnavailable> {
   const match = /^Bearer (ctc_[A-Za-z0-9]{40})$/i.exec(header);
   if (!match && oauthEnabled(env)) {
+    // Check the IP deny list before invoking ctc-auth so banned addresses cannot drive introspection or JWKS
+    // traffic, and fail closed on KV errors rather than forwarding unverified requests upstream.
+    const ipStatus = yield* checkIpDenied(env, address);
+    if (ipStatus === 'denied') return { status: 403, error: 'denied' };
+    if (ipStatus === 'unavailable') return yield* new StorageError({});
     // An OAuth access token or a dashboard key, both vouched for by ctc-auth: the bucket is the user. Each
     // introspection cache miss costs ctc-auth a lookup, so misses are metered: per address, at the address's own
     // minute rate, for credentials any string can reach; per user for a JWT, whose signature already held.
     const spend = (limiter: RateLimit, key: string) => storage(() => limiter.limit({ key })).pipe(Effect.map(rate => rate.success));
     const meters = { address: spend(env[QUOTAS[addressLimits].binding], `introspect:${address}`), user: (sub: string) => spend(env.RL_INTROSPECT, `u:${sub}`) };
     return yield* identifyBearer(env, header, meters).pipe(
-      Effect.map((verdict): Credential => verdict.kind === 'user' ? { bucket: `u:${verdict.sub}` }
+      Effect.map((verdict): Credential => verdict.kind === 'user' ? { bucket: `u:${verdict.sub}`, addressChecked: true }
         : verdict.kind === 'insufficient_scope' ? { status: 403, error: 'insufficient_scope' } : invalid),
       Effect.catchTag('IntrospectionThrottled', () => Effect.succeed<Credential>({ status: 429, error: 'rate_limited' })),
     );
@@ -100,15 +112,15 @@ const credentialBucket = Effect.fnUntraced(function* (env: Env, header: string, 
   if (cached && cached.until > now) return cached.bucket !== null ? { bucket: cached.bucket } : invalid;
   const rate = yield* storage(() => env[QUOTAS[addressLimits].binding].limit({ key: `key:${address}` }));
   if (!rate.success) return { status: 429, error: 'rate_limited' };
-  const addressDenied = yield* denied(env, [address]);
-  if (addressDenied === true) return { status: 403, error: 'denied' };
+  const addressDenied = yield* checkIpDenied(env, address);
+  if (addressDenied === 'denied') return { status: 403, error: 'denied' };
   const record = yield* readKey(env, hash);
   // Re-registering mints another key but no extra allowance. The bucket keeps the `k:` prefix: www accepts
   // `k:` and `ip:` forwarded caller keys (`u:` once W1 ships).
   const bucket = record && record.status === 'active' ? `k:${yield* hashKey(record.email.trim().toLowerCase())}` : null;
   rememberLegacyKey(hash, bucket, now);
   if (bucket === null) return invalid;
-  return addressDenied === false ? { bucket, addressChecked: true } : { bucket };
+  return addressDenied === 'allowed' ? { bucket, addressChecked: true } : { bucket };
 });
 /** The address bucket: an IPv4 address or an IPv6 /64. A published connector address keeps it as its bucket but
  *  gets the connector limits, because many people share it. */

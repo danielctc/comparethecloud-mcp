@@ -653,3 +653,55 @@ describe('with OAuth off', () => {
     expect(authCalls()).toBe(0);
   });
 });
+
+describe('IP deny list before OAuth and dashboard key verification', () => {
+  it.each<[string, () => Promise<string>]>([
+    ['an opaque access token', async () => 'opaqueAccessTokenFromBannedIp012345'],
+    ['a dashboard API key', async () => dashboardKey()],
+    ['a signed JWT', () => server.mint()],
+    ['a forged JWT', () => server.forge()],
+  ])('refuses a banned IP sending %s with 403 on /auth/mcp and /mcp without calling ctc-auth', async (_label, makeToken) => {
+    const { env, values, get } = setup();
+    values.set('deny:ip:192.0.2.20', 'abuse ban');
+    const token = await makeToken();
+    for (const path of ['/auth/mcp', '/mcp']) {
+      const response = await call(env, path, { token });
+      expect(response.status, path).toBe(403);
+      expect(await response.json(), path).toEqual({ error: 'denied', contact: 'https://www.comparethecloud.net/contact' });
+    }
+    expect(authCalls()).toBe(0);
+    expect(server.introspections).toHaveLength(0);
+    expect(server.jwksFetches).toBe(0);
+    expect(env.RL_KEY.limit).not.toHaveBeenCalled();
+    expect(get).toHaveBeenCalledWith('deny:ip:192.0.2.20');
+  });
+
+  it.each<[string, () => Promise<string>]>([
+    ['an opaque access token', async () => 'opaqueAccessTokenDuringKvOutage0123'],
+    ['a dashboard API key', async () => dashboardKey()],
+    ['a signed JWT', () => server.mint()],
+  ])('fails closed with 503 for %s when MCP_KEYS.get fails, without calling ctc-auth', async (_label, makeToken) => {
+    const { env, get } = setup();
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    get.mockRejectedValue(new Error('KV unavailable'));
+    const token = await makeToken();
+    for (const path of ['/auth/mcp', '/mcp']) {
+      const response = await call(env, path, { token });
+      expect(response.status, path).toBe(503);
+      expect(await response.json(), path).toEqual({ error: 'service_unavailable' });
+    }
+    expect(authCalls()).toBe(0);
+    expect(server.introspections).toHaveLength(0);
+    expect(server.jwksFetches).toBe(0);
+    expect(error).toHaveBeenCalledWith('deny_list_unavailable');
+  });
+
+  it('does not repeat the deny:ip KV read in authorise when credentialBucket already checked it', async () => {
+    const { env, get } = setup();
+    const response = await call(env, '/auth/mcp', { token: await server.mint() });
+    expect(response.status).toBe(200);
+    // Once on admission in credentialBucket, and once in recheck after reading the JSON body (never twice in authorise).
+    expect(get.mock.calls.map(([kvKey]) => kvKey)).toEqual(['deny:ip:192.0.2.20', 'deny:u:user_123', 'deny:ip:192.0.2.20']);
+  });
+});
+
