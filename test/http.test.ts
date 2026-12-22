@@ -1,3 +1,7 @@
+import { execFileSync } from 'node:child_process';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { Effect } from 'effect';
 import worker from '../src/index';
@@ -108,3 +112,88 @@ it('serves only the exact OpenAI challenge token when configured', async () => {
   expect(response.headers.get('Content-Type')).toMatch(/^text\/plain/);
   expect(await response.text()).toBe(env.OPENAI_APPS_CHALLENGE);
 });
+
+it('blocks cached and previously orphaned active keys immediately when deny:k:<sha256(email)> is set', async () => {
+  const { env, values } = mockEnv();
+  const cachedKey = `ctc_${'a'.repeat(40)}`;
+  const orphanedKey = `ctc_${'b'.repeat(40)}`;
+  const cachedHash = await Effect.runPromise(hashKey(cachedKey));
+  const orphanedHash = await Effect.runPromise(hashKey(orphanedKey));
+  const emailHash = await Effect.runPromise(hashKey(record.email));
+  values.set(`key:${cachedHash}`, JSON.stringify(record));
+  values.set(`key:${orphanedHash}`, JSON.stringify(record));
+  // Warm legacyKeyCache for cachedKey; orphanedKey is active in KV but absent from email:<email>.
+  vi.mocked(env.RL_KEY.limit).mockResolvedValueOnce({ success: false });
+  const warm = await worker.fetch(request('/mcp', { headers: { Authorization: `Bearer ${cachedKey}` } }), env, createExecutionContext());
+  expect(warm.status).toBe(429);
+  values.set(`deny:k:${emailHash}`, 'revoked');
+  const blockedCached = await worker.fetch(request('/mcp', { headers: { Authorization: `Bearer ${cachedKey}` } }), env, createExecutionContext());
+  expect(blockedCached.status).toBe(403);
+  expect(await blockedCached.json()).toMatchObject({ error: 'denied' });
+  const blockedOrphaned = await worker.fetch(request('/mcp', { headers: { Authorization: `Bearer ${orphanedKey}` } }), env, createExecutionContext());
+  expect(blockedOrphaned.status).toBe(403);
+  expect(await blockedOrphaned.json()).toMatchObject({ error: 'denied' });
+});
+
+it.each([
+  ['a legacy single-hash entry', 'legacy'],
+  ['a JSON array of multiple hashes', 'array'],
+])('revokes every listed key and sets deny:k:<sha256(email)> via revoke-key.mjs for %s', async (_label, mode) => {
+  const { env, values } = mockEnv();
+  const keyOne = `ctc_${'c'.repeat(40)}`;
+  const keyTwo = `ctc_${'d'.repeat(40)}`;
+  const orphanedKey = `ctc_${'e'.repeat(40)}`;
+  const hashOne = await Effect.runPromise(hashKey(keyOne));
+  const hashTwo = await Effect.runPromise(hashKey(keyTwo));
+  const orphanedHash = await Effect.runPromise(hashKey(orphanedKey));
+  const emailHash = await Effect.runPromise(hashKey(record.email));
+  values.set(`key:${hashOne}`, JSON.stringify(record));
+  values.set(`key:${orphanedHash}`, JSON.stringify(record));
+  if (mode === 'legacy') {
+    values.set(`email:${record.email}`, hashOne);
+  } else {
+    values.set(`key:${hashTwo}`, JSON.stringify(record));
+    values.set(`email:${record.email}`, JSON.stringify([hashOne, hashTwo]));
+  }
+  const script = execFileSync(process.execPath, ['scripts/revoke-key.mjs', record.email], { encoding: 'utf8' });
+  expect(script).toContain(`deny:k:${emailHash}`);
+  expect(script).toContain(`wrangler kv key delete 'deny:k:${emailHash}' --binding MCP_KEYS --remote`);
+  const dir = mkdtempSync(join(tmpdir(), 'ctc-revoke-'));
+  try {
+    const storePath = join(dir, 'kv.json');
+    writeFileSync(storePath, JSON.stringify(Object.fromEntries(values)));
+    const fakeNpx = join(dir, 'npx');
+    writeFileSync(fakeNpx, `#!/usr/bin/env node
+import { readFileSync, writeFileSync } from 'node:fs';
+const args = process.argv.slice(2);
+const store = JSON.parse(readFileSync(${JSON.stringify(storePath)}, 'utf8'));
+if (args[0] === 'wrangler' && args[1] === 'kv' && args[2] === 'key' && args[3] === 'get') {
+  const key = args[4];
+  if (!(key in store)) { console.error('not found'); process.exit(1); }
+  process.stdout.write(store[key]);
+} else if (args[0] === 'wrangler' && args[1] === 'kv' && args[2] === 'key' && args[3] === 'put') {
+  store[args[4]] = args[5];
+  writeFileSync(${JSON.stringify(storePath)}, JSON.stringify(store));
+} else {
+  console.error('unexpected command', args); process.exit(1);
+}
+`);
+    chmodSync(fakeNpx, 0o755);
+    execFileSync('/bin/sh', ['-c', script], { env: { ...process.env, PATH: `${dir}:${process.env.PATH ?? ''}` } });
+    const updated = JSON.parse(readFileSync(storePath, 'utf8')) as Record<string, string>;
+    values.clear();
+    for (const [k, v] of Object.entries(updated)) values.set(k, v);
+    expect(JSON.parse(values.get(`key:${hashOne}`)!)).toEqual({ ...record, status: 'revoked' });
+    if (mode === 'array') expect(JSON.parse(values.get(`key:${hashTwo}`)!)).toEqual({ ...record, status: 'revoked' });
+    expect(values.get(`deny:k:${emailHash}`)).toBeDefined();
+    // All listed keys and any historical orphaned key are now refused by the Worker.
+    expect((await worker.fetch(request('/mcp', { headers: { Authorization: `Bearer ${keyOne}` } }), env, createExecutionContext())).status).toBe(401);
+    if (mode === 'array') {
+      expect((await worker.fetch(request('/mcp', { headers: { Authorization: `Bearer ${keyTwo}` } }), env, createExecutionContext())).status).toBe(401);
+    }
+    expect((await worker.fetch(request('/mcp', { headers: { Authorization: `Bearer ${orphanedKey}` } }), env, createExecutionContext())).status).toBe(403);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+

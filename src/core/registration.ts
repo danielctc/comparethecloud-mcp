@@ -3,9 +3,19 @@ import { SITE_URL, TIERS, type Env } from '../env';
 import { escapeHtml } from '../html';
 import { readUpTo } from './body';
 import { anonymousBucket } from './ip';
-import { generateKey, hashKey, readJson, storage, writeKey, type KeyRecord } from './keys';
+import { CorruptRecord, generateKey, hashKey, readJson, storage, writeKey, type KeyRecord } from './keys';
 
 const length = (min: number, max: number) => Schema.String.check(Schema.isMinLength(min), Schema.isMaxLength(max));
+const KeyHash = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/));
+const EmailKeyValue = Schema.Union([KeyHash, Schema.fromJsonString(Schema.Array(KeyHash))]);
+const readEmailHashes = Effect.fn('readEmailHashes')(function* (env: Env, key: string) {
+  const raw = yield* storage(() => env.MCP_KEYS.get(key));
+  if (raw === null) return [] as readonly string[];
+  const parsed = yield* Schema.decodeUnknownEffect(EmailKeyValue)(raw).pipe(
+    Effect.mapError(() => new CorruptRecord({ key })),
+  );
+  return typeof parsed === 'string' ? [parsed] : parsed;
+});
 const Registration = Schema.Struct({
   name: length(2, 80),
   email: length(3, 254).check(Schema.isPattern(/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/)),
@@ -72,16 +82,22 @@ export const register = Effect.fn('register')(function* (request: Request, env: 
     expirationTtl: Math.max(60, Math.ceil((counter.expiresAt - now) / 1000)),
   }));
   // Re-registering issues an additional key and leaves earlier keys active: the form proves nothing about
-  // who owns the address, so revoking here would let anyone lock a user out. Revocation is operator-only.
+  // who owns the address, so revoking here would let anyone lock a user out. Revocation is operator-only,
+  // and email:<email> keeps every issued hash so revocation can disable them all.
   const emailKey = `email:${details.email}`;
+  yield* readEmailHashes(env, emailKey);
   const key = yield* generateKey;
   const hash = yield* hashKey(key);
   const createdAt = DateTime.formatIso(clock);
   const record: KeyRecord = { name: details.name, email: details.email, org: details.org, use: details.use,
     createdAt, tier: 'registered', status: 'active' };
   yield* writeKey(env, hash, record);
-  yield* storage(() => env.MCP_KEYS.put(emailKey, hash)).pipe(
-    Effect.andThen(sendKey(env, details.email, key)),
+  yield* sendKey(env, details.email, key).pipe(
+    Effect.andThen(readEmailHashes(env, emailKey)),
+    Effect.andThen(existing => {
+      const hashes = existing.includes(hash) ? existing : [...existing, hash];
+      return storage(() => env.MCP_KEYS.put(emailKey, JSON.stringify(hashes)));
+    }),
     Effect.catch(error => writeKey(env, hash, { ...record, status: 'revoked' }).pipe(
       Effect.andThen(Effect.fail(error)),
     )),
