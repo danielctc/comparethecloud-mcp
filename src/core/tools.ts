@@ -13,18 +13,18 @@ export const toolTitles = {
   get_content: 'Get content', site_guide: 'Site guide', search: 'Search knowledge', fetch: 'Fetch knowledge',
 } as const;
 export type ToolName = keyof typeof toolTitles;
-export interface ToolInput {
+interface ToolInput {
   q?: string; category?: string; location?: string; limit?: number;
   slug?: string; query?: string; id?: string; facet?: 'primary_category' | 'location_city' | 'services';
   type?: 'article' | 'news' | 'opinion';
 }
-export interface ToolResult {
+interface ToolResult {
   [key: string]: unknown;
   content: { type: 'text'; text: string }[];
   structuredContent: Record<string, unknown>;
   isError?: boolean;
 }
-export const result = (text: string, data: Record<string, unknown>, isError = false): ToolResult => ({
+const result = (text: string, data: Record<string, unknown>, isError = false): ToolResult => ({
   content: [{ type: 'text', text: `${SOURCE}\n\n${text}` }], structuredContent: data,
   ...(isError ? { isError: true } : {}),
 });
@@ -175,7 +175,7 @@ export const runTool = (name: ToolName, input: ToolInput, context: UpstreamConte
 
 /** The tools that look one record up by slug or id, the ones with a not-found message: a run of misses from
  *  them is how slugs get guessed, so each reserves a not-found slot when its request is admitted. */
-export const LOOKUP_TOOLS: ReadonlySet<string> = new Set(Object.keys(notFound));
+const LOOKUP_TOOLS: ReadonlySet<string> = new Set(Object.keys(notFound));
 const CONTENT_TYPES = new Set(['article', 'news', 'opinion']);
 /** What one tool call costs beyond the call itself: a provider profile (get_provider, fetch provider:), a full
  *  content read (get_content, fetch article:, news:, opinion:), and a not-found slot for any lookup. The one

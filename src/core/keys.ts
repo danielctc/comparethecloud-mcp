@@ -10,8 +10,8 @@ export const KeyRecord = Schema.Struct({
   status: Schema.Literals(['active', 'revoked']),
 });
 export type KeyRecord = typeof KeyRecord.Type;
-export class StorageError extends Schema.TaggedError<StorageError>()('StorageError', {}) {}
-export class CorruptRecord extends Schema.TaggedError<CorruptRecord>()('CorruptRecord', { key: Schema.String }) {}
+class StorageError extends Schema.TaggedError<StorageError>()('StorageError', {}) {}
+class CorruptRecord extends Schema.TaggedError<CorruptRecord>()('CorruptRecord', { key: Schema.String }) {}
 export const storage = <A>(operation: () => Promise<A>) => Effect.tryPromise({
   try: operation, catch: () => new StorageError({}),
 });
@@ -28,7 +28,7 @@ export const readJson = Effect.fn('readJson')(function* <S extends Schema.Top>(e
   );
 });
 /** A corrupt key record reads as "no such key" (a 401); a storage failure still propagates (a 503). */
-export const readKey = (env: Env, hash: string) => readJson(env, `key:${hash}`, KeyRecord).pipe(
+const readKey = (env: Env, hash: string) => readJson(env, `key:${hash}`, KeyRecord).pipe(
   Effect.catchTag('CorruptRecord', () => Effect.succeed(null)),
 );
 export const writeKey = (env: Env, hash: string, record: KeyRecord) =>

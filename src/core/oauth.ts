@@ -12,7 +12,7 @@ import { readUpTo } from './body';
  * key can only be checked by introspection. Answers are cached for under 60 seconds and never past exp, negatives
  * included. Any failure to get a clean answer is a deny: there is no fail-open.
  */
-export const AUTH_ISSUER = 'https://auth.comparethecloud.net';
+const AUTH_ISSUER = 'https://auth.comparethecloud.net';
 const JWKS_URL = `${AUTH_ISSUER}/api/auth/jwks`;
 const INTROSPECTION_URL = `${AUTH_ISSUER}/api/auth/oauth2/introspect`;
 export const RESOURCE_PATH = '/auth/mcp';
@@ -20,7 +20,7 @@ export const METADATA_PATH = `/.well-known/oauth-protected-resource${RESOURCE_PA
 /** The scope a token needs for these read-only tools. */
 export const REQUIRED_SCOPE = 'mcp:read';
 /** The resource identifier: the URL a client connects to, and the audience its token must carry. */
-export const resourceId = (env: Env) => `${env.PUBLIC_ORIGIN}${RESOURCE_PATH}`;
+const resourceId = (env: Env) => `${env.PUBLIC_ORIGIN}${RESOURCE_PATH}`;
 export const metadataUrl = (env: Env) => `${env.PUBLIC_ORIGIN}${METADATA_PATH}`;
 /** Off unless exactly "true": the string "false" is truthy, and a typo must leave sign-in off. */
 export const oauthEnabled = (env: Env) => env.OAUTH_ENABLED === 'true';
@@ -67,16 +67,16 @@ const MAX_RESPONSE_BYTES = 65_536;
 
 export class AuthUnavailable extends Schema.TaggedError<AuthUnavailable>()('AuthUnavailable', {}) {}
 /** The address, or for a JWT the user, has spent its revocation checks for this minute. */
-export class IntrospectionThrottled extends Schema.TaggedError<IntrospectionThrottled>()('IntrospectionThrottled', {}) {}
+class IntrospectionThrottled extends Schema.TaggedError<IntrospectionThrottled>()('IntrospectionThrottled', {}) {}
 class IntrospectionFailed extends Schema.TaggedError<IntrospectionFailed>()('IntrospectionFailed', {}) {}
 /** Spends one introspection from a minute's allowance; true when it may go ahead. */
-export type Admit = Effect.Effect<boolean, unknown>;
+type Admit = Effect.Effect<boolean, unknown>;
 /** Where a credential's cache misses are metered: per address for anything any string can reach, per user for a
  *  JWT, which only gets as far as introspection once its signature holds. */
-export interface Meters { address: Admit; user: (sub: string) => Admit }
+interface Meters { address: Admit; user: (sub: string) => Admit }
 
 /** Whose credential this is, or why it gets nothing: invalid is a 401, insufficient scope a 403. */
-export type Verdict = { kind: 'user'; sub: string } | { kind: 'invalid' } | { kind: 'insufficient_scope' };
+type Verdict = { kind: 'user'; sub: string } | { kind: 'invalid' } | { kind: 'insufficient_scope' };
 const user = (sub: string): Verdict => ({ kind: 'user', sub });
 const invalid: Verdict = { kind: 'invalid' };
 const insufficientScope: Verdict = { kind: 'insufficient_scope' };
@@ -270,29 +270,33 @@ const verifyLocally = Effect.fnUntraced(function* (env: Env, token: string): Eff
   );
 });
 
+/** Validate the non-scope claims shared by JWTs and opaque tokens, returning the subject and read-scope flag. */
+const inspectClaims = (env: Env, claims: Claims): Option.Option<{ sub: string; canRead: boolean }> => {
+  // A sender-constrained token is not a bearer token; this server cannot check its proof.
+  if (claims.cnf !== undefined || !forThisResource(env, claims.aud)) return Option.none();
+  return Option.map(userSubject(claims), sub => ({ sub, canRead: grantsRead(claims.scope) }));
+};
+
 /** What a token's claims, from the JWT or from introspection, say about this resource. Every check a future
  *  claim needs (ctc-auth's grant stamp, say) belongs here, so both token kinds get it. */
-const judgeClaims = (env: Env, claims: Claims): Verdict => {
-  // A sender-constrained token is not a bearer token; this server cannot check its proof.
-  if (claims.cnf !== undefined || !forThisResource(env, claims.aud)) return invalid;
-  const subject = userSubject(claims);
-  if (Option.isNone(subject)) return invalid;
-  return grantsRead(claims.scope) ? user(subject.value) : insufficientScope;
-};
+const judgeClaims = (env: Env, claims: Claims): Verdict =>
+  Option.match(inspectClaims(env, claims), {
+    onNone: () => invalid,
+    onSome: ({ sub, canRead }) => canRead ? user(sub) : insufficientScope,
+  });
 
 /** A JWT: verified locally, then always introspected, before scope is judged, so a revoked token is told to sign
  *  in again (401) rather than to ask for more scope (403). The answer, not the token, decides. */
 const verifyJwt = Effect.fnUntraced(function* (env: Env, token: string, meters: Meters): Effect.fn.Return<Verdict, AuthUnavailable | IntrospectionThrottled> {
   const verified = yield* verifyLocally(env, token);
   if (Option.isNone(verified)) return invalid;
-  const local = judgeClaims(env, verified.value);
-  const subject = userSubject(verified.value);
-  if (local.kind === 'invalid' || Option.isNone(subject)) return invalid;
-  const answer = yield* introspect(env, token, { cache: jwtAnswers, admit: meters.user(subject.value), accessToken: true });
+  const local = inspectClaims(env, verified.value);
+  if (Option.isNone(local)) return invalid;
+  const answer = yield* introspect(env, token, { cache: jwtAnswers, admit: meters.user(local.value.sub), accessToken: true });
   if (!answer.active) return invalid;
   // The bucket stays the verified token's own subject; the answer must still vouch for the resource and scope.
   if (!forThisResource(env, answer.aud) || answer.cnf !== undefined) return invalid;
-  return grantsRead(answer.scope) ? local : insufficientScope;
+  return local.value.canRead && grantsRead(answer.scope) ? user(local.value.sub) : insufficientScope;
 });
 
 /** An opaque token has nothing to check locally, so introspection must vouch for every claim a JWT would carry. */

@@ -12,7 +12,7 @@ const Registration = Schema.Struct({
   org: length(0, 200), use: length(10, 500), terms: Schema.Literal(true),
 });
 const Counter = Schema.Struct({ count: Schema.Number, expiresAt: Schema.Number });
-export class RegistrationError extends Schema.TaggedError<RegistrationError>()('RegistrationError', {
+class RegistrationError extends Schema.TaggedError<RegistrationError>()('RegistrationError', {
   status: Schema.Number, message: Schema.String,
 }) {}
 const SEND_FAILED = 'Could not send, try again later.';
@@ -47,7 +47,7 @@ const sendKey = Effect.fn('sendKey')(function* (env: Env, email: string, key: st
   }
 });
 
-export const register = Effect.fn('register')(function* (request: Request, env: Env) {
+const register = Effect.fn('register')(function* (request: Request, env: Env) {
   if (!request.headers.get('Content-Type')?.toLowerCase().startsWith('application/x-www-form-urlencoded')) {
     return yield* new RegistrationError({ status: 415, message: 'Please submit the registration form.' });
   }

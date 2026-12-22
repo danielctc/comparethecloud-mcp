@@ -2,7 +2,7 @@ import { Effect, Schema } from 'effect';
 import { version } from '../../package.json';
 import type { Env } from '../env';
 
-export class UpstreamError extends Schema.TaggedError<UpstreamError>()('UpstreamError', {
+class UpstreamError extends Schema.TaggedError<UpstreamError>()('UpstreamError', {
   status: Schema.Number,
   message: Schema.String,
 }) {}
@@ -23,7 +23,7 @@ export interface UpstreamContext {
 // The Cache API honours the www Cache-Control header, which is the one place the TTL is decided.
 const edgeCache = (): Cache | undefined => (globalThis as { caches?: CacheStorage }).caches?.default;
 
-export const requestUpstream = Effect.fn('requestUpstream')(function* (
+const requestUpstream = Effect.fn('requestUpstream')(function* (
   context: UpstreamContext, path: string, body?: unknown,
 ) {
   const url = new URL(path, context.env.SITE_ORIGIN);

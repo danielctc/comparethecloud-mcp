@@ -18,7 +18,9 @@ export function createServer(context: UpstreamContext): McpServer {
     server.registerTool(name, {
       ...definition, title: toolTitles[name], icons,
       annotations: { title: toolTitles[name], readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-    }, input => Effect.runPromise(callTool(name, input, context)));
+    }, () => {
+      throw new Error('Tool execution is handled by the low-level tools/call request handler.');
+    });
   }
   // Use the public low-level handler so validation errors also carry our source note.
   server.server.setRequestHandler('tools/call', request => Effect.runPromise(
