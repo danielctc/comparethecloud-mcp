@@ -38,7 +38,7 @@ try {
   for (const file of new Set(files)) {
     const contents = await readFile(file);
     const destination = resolve(snapshot, file); await mkdir(dirname(destination), { recursive: true }); await cp(file, destination);
-    if (/^(src|public)\//.test(file) && !file.endsWith('.png')) {
+    if (/^(src|public)\//.test(file) && !/\.(png|ico|mp4)$/i.test(file)) {
       const text = contents.toString('utf8');
       assert.ok(!/purple/i.test(text), `Disallowed colour word in ${file}`);
       for (const match of text.matchAll(/#([a-f\d]{6}|[a-f\d]{3})\b/gi)) {

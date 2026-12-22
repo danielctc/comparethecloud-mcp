@@ -26,3 +26,17 @@ it('advertises the limits the ratelimit bindings enforce', () => {
     expect([Number(line![1]), Number(line![2])]).toEqual([limit, window]);
   }
 });
+it('pins all dependency ranges in package.json without floating tags', () => {
+  const pkg = json('package.json');
+  const floating: string[] = [];
+  for (const section of ['dependencies', 'devDependencies'] as const) {
+    const entries = (pkg[section] ?? {}) as Record<string, string>;
+    for (const [name, range] of Object.entries(entries)) {
+      if (/^(latest|next|\*)$/i.test(range.trim())) {
+        floating.push(`${section}.${name}=${range}`);
+      }
+    }
+  }
+  expect(floating).toEqual([]);
+});
+
