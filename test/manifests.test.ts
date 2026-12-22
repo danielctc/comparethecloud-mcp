@@ -10,7 +10,7 @@ const read = (path: string) => readFileSync(resolve(root, path), 'utf8');
 const json = (path: string) => JSON.parse(read(path)) as Record<string, unknown>;
 const ENDPOINT = 'https://mcp.comparethecloud.net/mcp';
 
-it.each(['.claude-plugin/plugin.json', '.cursor-plugin/plugin.json', 'gemini-extension.json'])('%s carries the package version', path => {
+it.each(['.claude-plugin/plugin.json', '.cursor-plugin/plugin.json', 'gemini-extension.json', 'plugins/chatgpt/plugin.json'])('%s carries the package version', path => {
   expect(json(path).version).toBe(version);
 });
 it.each(['.mcp.json', 'mcp.json', 'gemini-extension.json'])('%s points at the live endpoint', path => {
