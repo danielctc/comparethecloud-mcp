@@ -176,6 +176,14 @@ const awaitLoad = Effect.fnUntraced(function* () {
   jwksWaiters += 1;
   return yield* pollLoad(now).pipe(Effect.ensuring(Effect.sync(() => { if (loadingUntil === claim) jwksWaiters -= 1; })));
 });
+/** Ask the address limiter and ban list before a fetch. Undefined means go ahead. With keys held and no unknown kid,
+ *  a busy or failing limiter serves on those keys, so only a ban stops the request: no call to ctc-auth is made
+ *  here, and the introspection step still checks the ban list. */
+const admitFetch = (admitJwks: Admit, forced: boolean) => admitJwks.pipe(
+  Effect.mapError(cause => cause instanceof AddressDenied ? cause : new AuthUnavailable({})),
+  Effect.flatMap(admitted => admitted ? Effect.succeed(undefined) : Effect.fail(new IntrospectionThrottled({}))),
+  Effect.catch(cause => jwks && !forced && !(cause instanceof AddressDenied) ? Effect.succeed(jwks) : Effect.fail(cause)),
+);
 const loadJwks = Effect.fnUntraced(function* (force: boolean, admitJwks?: Admit) {
   const canFetch = (now: number, forced: boolean) =>
     !(now < loadingUntil || (forced ? now - lastForcedAt < JWKS_FORCED_COOLDOWN_MS || now < retryAt : now < refreshAt));
@@ -185,9 +193,8 @@ const loadJwks = Effect.fnUntraced(function* (force: boolean, admitJwks?: Admit)
   let forced = force && jwks !== undefined;
   if (!canFetch(now, forced)) return forced || !jwks ? yield* new AuthUnavailable({}) : jwks;
   if (admitJwks) {
-    if (!(yield* admitJwks.pipe(Effect.mapError(cause => cause instanceof AddressDenied ? cause : new AuthUnavailable({}))))) {
-      return yield* new IntrospectionThrottled({});
-    }
+    const held = yield* admitFetch(admitJwks, forced);
+    if (held) return held;
     // Another request may have claimed the fetch while admitJwks ran; re-check before claiming.
     now = yield* awaitLoad();
     forced = force && jwks !== undefined;

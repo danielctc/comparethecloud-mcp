@@ -801,3 +801,22 @@ describe('IP deny list before OAuth and dashboard key verification', () => {
   });
 });
 
+describe('a sign-in key refresh that the address limiter refuses', () => {
+  it.each<[string, () => Promise<{ success: boolean }>]>([
+    ['is over its limit', async () => ({ success: false })],
+    ['fails', async () => { throw new Error('limiter down'); }],
+  ])('serves signed-in users on the keys it holds when a refresh is due and the address limiter %s', async (_label, answer) => {
+    vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(new Date('2026-11-13T12:00:00Z'));
+    const { env, values } = setup();
+    expect((await call(env, '/auth/mcp', { token: await server.mint({ sub: 'user_warm' }) })).status).toBe(200);
+    vi.setSystemTime(new Date('2026-11-13T12:11:00Z'));
+    vi.mocked(env.RL_ANON.limit).mockImplementation(answer);
+    expect((await call(env, '/auth/mcp', { token: await server.mint({ sub: 'user_shared_office' }) })).status).toBe(200);
+    expect(server.jwksFetches).toBe(1);
+    // The held keys are no way round a ban: the introspection step still refuses the address.
+    values.set('deny:ip:192.0.2.20', 'abuse ban');
+    const asked = server.introspections.length;
+    expect((await call(env, '/auth/mcp', { token: await server.mint({ sub: 'user_banned_office' }) })).status).toBe(403);
+    expect(server.introspections).toHaveLength(asked);
+  });
+});
