@@ -241,3 +241,11 @@ it('sets deny:k:<sha256(email)> even when email:<email> is missing', async () =>
   expect((await worker.fetch(request('/mcp', { headers: { Authorization: `Bearer ${orphanedKey}` } }), env, createExecutionContext())).status).toBe(403);
 });
 
+it('aliases GET /logo.png to /logo-512.png when fetching static assets', async () => {
+  const { env } = mockEnv();
+  const response = await worker.fetch(request('/logo.png'), env, createExecutionContext());
+  expect(response.status).toBe(200);
+  expect(env.ASSETS.fetch).toHaveBeenCalledTimes(1);
+  const forwarded = vi.mocked(env.ASSETS.fetch).mock.calls[0]![0] as Request;
+  expect(new URL(forwarded.url).pathname).toBe('/logo-512.png');
+});
