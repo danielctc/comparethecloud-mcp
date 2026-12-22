@@ -3,7 +3,9 @@ import { SITE_URL, TIERS, type Env } from '../env';
 import { escapeHtml } from '../html';
 import { readUpTo } from './body';
 import { anonymousBucket } from './ip';
-import { generateKey, hashKey, readJson, storage, writeKey, type KeyRecord } from './keys';
+import { generateKey, hashKey, storage, writeKey, type KeyRecord } from './keys';
+import { QuotaUnavailable } from './limits';
+import type { RegistrationVerdict } from './quota';
 
 const length = (min: number, max: number) => Schema.String.check(Schema.isMinLength(min), Schema.isMaxLength(max));
 const Registration = Schema.Struct({
@@ -11,18 +13,50 @@ const Registration = Schema.Struct({
   email: length(3, 254).check(Schema.isPattern(/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/)),
   org: length(0, 200), use: length(10, 500), terms: Schema.Literal(true),
 });
-const Counter = Schema.Struct({ count: Schema.Number, expiresAt: Schema.Number });
 export class RegistrationError extends Schema.TaggedError<RegistrationError>()('RegistrationError', {
   status: Schema.Number, message: Schema.String,
 }) {}
 const SEND_FAILED = 'Could not send, try again later.';
+const UNAVAILABLE = 'Registration is temporarily unavailable, try again later.';
+const CROSS_ORIGIN = 'Cross-origin registration requests are not allowed.';
+const TOO_MANY = 'Too many registrations. Please try again in an hour.';
 const MAX_FORM_BYTES = 16_384;
+const REGISTRATION_WINDOW_MS = 3_600_000;
+const REGISTRATION_IP_LIMIT = 5;
+const REGISTRATION_EMAIL_LIMIT = 3;
 const tooLarge = () => new RegistrationError({ status: 413, message: 'The registration form is too large.' });
 /** Read the form up to a byte cap, so a chunked request without Content-Length is bounded as well. */
 const readBounded = (request: Request, max: number) => readUpTo(request.body, max).pipe(
   Effect.mapError(error => error._tag === 'BodyTooLarge' ? tooLarge() : new RegistrationError({ status: 400, message: 'Could not read the registration form.' })),
 );
 const sendFailed = () => new RegistrationError({ status: 500, message: SEND_FAILED });
+
+/** Require a matching Origin header, or Sec-Fetch-Site: same-origin when Origin is absent. */
+const verifyOrigin = Effect.fn('verifyOrigin')(function* (request: Request, env: Env) {
+  const allowed = yield* Effect.sync(() => {
+    let expected: string;
+    try {
+      expected = new URL(env.PUBLIC_ORIGIN).origin;
+    } catch {
+      return false;
+    }
+    const secFetchSite = request.headers.get('Sec-Fetch-Site')?.trim().toLowerCase() ?? null;
+    if (secFetchSite !== null && secFetchSite !== 'same-origin') return false;
+    const origin = request.headers.get('Origin');
+    if (origin !== null) return origin === expected;
+    return secFetchSite === 'same-origin';
+  });
+  if (!allowed) return yield* new RegistrationError({ status: 403, message: CROSS_ORIGIN });
+});
+
+const consumeRegistrationLimit = Effect.fn('consumeRegistrationLimit')(function* (
+  env: Env, bucket: string, windowMs: number, limit: number,
+): Effect.fn.Return<RegistrationVerdict, QuotaUnavailable> {
+  return yield* Effect.tryPromise({
+    try: async (): Promise<RegistrationVerdict> => await env.QUOTA.getByName(bucket).consumeRegistration(windowMs, limit),
+    catch: () => new QuotaUnavailable({}),
+  });
+});
 
 const sendKey = Effect.fn('sendKey')(function* (env: Env, email: string, key: string) {
   const endpoint = `${env.PUBLIC_ORIGIN}/mcp`;
@@ -48,6 +82,7 @@ const sendKey = Effect.fn('sendKey')(function* (env: Env, email: string, key: st
 });
 
 export const register = Effect.fn('register')(function* (request: Request, env: Env) {
+  yield* verifyOrigin(request, env);
   if (!request.headers.get('Content-Type')?.toLowerCase().startsWith('application/x-www-form-urlencoded')) {
     return yield* new RegistrationError({ status: 415, message: 'Please submit the registration form.' });
   }
@@ -61,16 +96,14 @@ export const register = Effect.fn('register')(function* (request: Request, env: 
   }).pipe(Effect.mapError(() => new RegistrationError({
     status: 400, message: 'Enter a name (2–80 characters), a valid work email and your intended use (10–500 characters), and agree to the terms and privacy policy.',
   })));
-  // Per IPv4 address or IPv6 /64, like the MCP buckets: `reg:192.0.2.1` keeps its old shape.
-  const counterKey = `reg:${anonymousBucket(request.headers.get('CF-Connecting-IP')).slice('ip:'.length)}`;
+  // Per IPv4 address or IPv6 /64, serialised in QuotaCounter so concurrent callers cannot overspend.
+  const ipBucket = `reg:${anonymousBucket(request.headers.get('CF-Connecting-IP'))}`;
+  const ipVerdict = yield* consumeRegistrationLimit(env, ipBucket, REGISTRATION_WINDOW_MS, REGISTRATION_IP_LIMIT);
+  if (!ipVerdict.ok) return yield* new RegistrationError({ status: 429, message: TOO_MANY });
+  const emailHash = yield* hashKey(details.email);
+  const emailVerdict = yield* consumeRegistrationLimit(env, `reg:email:${emailHash}`, REGISTRATION_WINDOW_MS, REGISTRATION_EMAIL_LIMIT);
+  if (!emailVerdict.ok) return yield* new RegistrationError({ status: 429, message: TOO_MANY });
   const clock = yield* DateTime.now;
-  const now = DateTime.toEpochMillis(clock);
-  const stored = yield* readJson(env, counterKey, Counter);
-  const counter = stored && stored.expiresAt > now ? stored : { count: 0, expiresAt: now + 3_600_000 };
-  if (counter.count >= 5) return yield* new RegistrationError({ status: 429, message: 'Too many registrations. Please try again in an hour.' });
-  yield* storage(() => env.MCP_KEYS.put(counterKey, JSON.stringify({ ...counter, count: counter.count + 1 }), {
-    expirationTtl: Math.max(60, Math.ceil((counter.expiresAt - now) / 1000)),
-  }));
   // Re-registering issues an additional key and leaves earlier keys active: the form proves nothing about
   // who owns the address, so revoking here would let anyone lock a user out. Revocation is operator-only.
   const emailKey = `email:${details.email}`;
@@ -93,9 +126,8 @@ export const registerSafely = Effect.fn('registerSafely')(function* (request: Re
   return yield* register(request, env).pipe(
     Effect.catch(error => {
       if (error._tag === 'RegistrationError') return Effect.succeed({ status: error.status, sent: false, message: error.message });
-      console.error('register_failed', error._tag, error._tag === 'CorruptRecord' ? error.key : '');
-      // A corrupt counter row blocks that IP until its TTL passes; say so rather than blaming the email.
-      if (error._tag === 'CorruptRecord') return Effect.succeed({ status: 503, sent: false, message: 'Registration is temporarily unavailable, try again later.' });
+      console.error('register_failed', error._tag);
+      if (error._tag === 'QuotaUnavailable') return Effect.succeed({ status: 503, sent: false, message: UNAVAILABLE });
       return Effect.succeed({ status: 500, sent: false, message: SEND_FAILED });
     }),
     Effect.catchCause(() => Effect.succeed({ status: 500, sent: false, message: SEND_FAILED })),

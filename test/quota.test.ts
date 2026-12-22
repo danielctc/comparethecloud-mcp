@@ -238,3 +238,25 @@ it('lifts an earlier not-found block once the address is classed as a connector'
   // The OpenAI manifest loads and the same address is now a connector, which has no not-found block.
   expect(await quota.consume(call, QUOTAS.connector)).toEqual({ ok: true });
 });
+
+it('enforces registration limits atomically across concurrent calls and resets after the window', async () => {
+  const { namespace, objects } = quotaNamespace();
+  namespace.getByName('reg:ip:192.0.2.1');
+  const { counter: regCounter, storage } = objects.get('reg:ip:192.0.2.1')!;
+  const verdicts = await Promise.all(Array.from({ length: 10 }, () => regCounter.consumeRegistration(3_600_000, 5)));
+  expect(verdicts.filter(verdict => verdict.ok)).toHaveLength(5);
+  expect(verdicts.filter(verdict => !verdict.ok)).toEqual(Array(5).fill({ ok: false, retryAfter: 3_600 }));
+  expect(storage.alarmAt).toBe(Date.parse('2026-11-13T13:00:00Z'));
+  // Early alarm reschedules rather than deleting active registration state.
+  await regCounter.alarm();
+  expect(storage.data.get('registration')).toBeDefined();
+  expect(storage.alarmAt).toBe(Date.parse('2026-11-13T13:00:00Z'));
+  // Once the window expires, alarm clears storage and a fresh window starts.
+  vi.setSystemTime(new Date('2026-11-13T13:00:00Z'));
+  await regCounter.alarm();
+  expect(storage.data.size).toBe(0);
+  expect(await regCounter.consumeRegistration(3_600_000, 5)).toEqual({ ok: true });
+  // Corrupt registration state starts fresh rather than failing every call.
+  storage.data.set('registration', { count: 'many' });
+  expect(await regCounter.consumeRegistration(3_600_000, 5)).toEqual({ ok: true });
+});

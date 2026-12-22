@@ -5,7 +5,7 @@ import worker from '../src/index';
 import { hashKey } from '../src/core/keys';
 import { mockEnv, registrationRequest } from './helpers';
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
 describe('registration', () => {
   it('returns the success page for a honeypot without touching KV or sending email', async () => {
     const { env, values, get, put } = mockEnv();
@@ -33,7 +33,7 @@ describe('registration', () => {
     expect(JSON.parse(values.get(`key:${hash}`)!)).toMatchObject({ status: 'active', tier: 'registered', name: 'Test Person' });
     expect(JSON.stringify([...values])).not.toContain(key);
     expect(await response.text()).not.toContain(key);
-    expect(put.mock.calls.find(([name]) => name.startsWith('reg:'))?.[2]).toMatchObject({ expirationTtl: 3600 });
+    expect(put.mock.calls.find(([name]) => name.startsWith('reg:'))).toBeUndefined();
   });
   it('refuses an oversized chunked form before reading it all', async () => {
     const { env, put } = mockEnv();
@@ -41,7 +41,7 @@ describe('registration', () => {
       start(controller) { for (let i = 0; i < 20; i += 1) controller.enqueue(new TextEncoder().encode('a'.repeat(1024))); controller.close(); },
     });
     const request = new Request('https://mcp.comparethecloud.net/register', { method: 'POST', body, duplex: 'half',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'CF-Connecting-IP': '192.0.2.1' } } as RequestInit);
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'CF-Connecting-IP': '192.0.2.1', Origin: 'https://mcp.comparethecloud.net' } } as RequestInit);
     const response = await worker.fetch(request, env, createExecutionContext());
     expect(response.status).toBe(413); expect(put).not.toHaveBeenCalled();
   });
@@ -79,21 +79,95 @@ describe('registration', () => {
   });
   it('allows five registrations per IP then returns 429 without sending a sixth email', async () => {
     const { env } = mockEnv(); const fetch = vi.fn(async () => Response.json({ id: 'email-id' })); vi.stubGlobal('fetch', fetch);
-    for (let i = 0; i < 5; i++) expect((await worker.fetch(registrationRequest(), env, createExecutionContext())).status).toBe(200);
-    expect((await worker.fetch(registrationRequest(), env, createExecutionContext())).status).toBe(429);
+    for (let i = 0; i < 5; i++) expect((await worker.fetch(registrationRequest({ email: `person-${i}@example.test` }), env, createExecutionContext())).status).toBe(200);
+    expect((await worker.fetch(registrationRequest({ email: 'person-5@example.test' }), env, createExecutionContext())).status).toBe(429);
     expect(fetch).toHaveBeenCalledTimes(5);
   });
   it('counts registrations per IPv6 /64, so rotating addresses inside one network buys nothing', async () => {
     const { env } = mockEnv(); vi.stubGlobal('fetch', vi.fn(async () => Response.json({ id: 'email-id' })));
-    const from = (ip: string) => { const request = registrationRequest(); request.headers.set('CF-Connecting-IP', ip); return request; };
-    for (let i = 1; i <= 5; i++) expect((await worker.fetch(from(`2001:db8:5:5::${i}`), env, createExecutionContext())).status).toBe(200);
-    expect((await worker.fetch(from('2001:db8:5:5::99'), env, createExecutionContext())).status).toBe(429);
-    expect((await worker.fetch(from('2001:db8:5:6::1'), env, createExecutionContext())).status).toBe(200);
+    const from = (ip: string, email: string) => { const request = registrationRequest({ email }); request.headers.set('CF-Connecting-IP', ip); return request; };
+    for (let i = 1; i <= 5; i++) expect((await worker.fetch(from(`2001:db8:5:5::${i}`, `person-${i}@example.test`), env, createExecutionContext())).status).toBe(200);
+    expect((await worker.fetch(from('2001:db8:5:5::99', 'person-6@example.test'), env, createExecutionContext())).status).toBe(429);
+    expect((await worker.fetch(from('2001:db8:5:6::1', 'person-7@example.test'), env, createExecutionContext())).status).toBe(200);
   });
   it('accepts a fresh registration after the fixed window expires', async () => {
-    const { env, values } = mockEnv();
-    values.set('reg:192.0.2.1', JSON.stringify({ count: 5, expiresAt: 0 }));
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-11-13T12:00:00Z'));
+    const { env } = mockEnv();
     vi.stubGlobal('fetch', vi.fn(async () => Response.json({ id: 'email-id' })));
-    expect((await worker.fetch(registrationRequest(), env, createExecutionContext())).status).toBe(200);
+    for (let i = 0; i < 5; i++) expect((await worker.fetch(registrationRequest({ email: `person-${i}@example.test` }), env, createExecutionContext())).status).toBe(200);
+    expect((await worker.fetch(registrationRequest({ email: 'person-5@example.test' }), env, createExecutionContext())).status).toBe(429);
+    vi.setSystemTime(new Date('2026-11-13T13:00:00Z'));
+    expect((await worker.fetch(registrationRequest({ email: 'person-6@example.test' }), env, createExecutionContext())).status).toBe(200);
+  });
+  it('admits at most 5 of 10 concurrent registrations from the same IP and rejects the rest with 429', async () => {
+    const { env } = mockEnv();
+    const fetch = vi.fn(async () => Response.json({ id: 'email-id' })); vi.stubGlobal('fetch', fetch);
+    const responses = await Promise.all(
+      Array.from({ length: 10 }, (_, i) => worker.fetch(registrationRequest({ email: `person-${i}@example.test` }), env, createExecutionContext())),
+    );
+    expect(responses.filter(response => response.status === 200)).toHaveLength(5);
+    expect(responses.filter(response => response.status === 429)).toHaveLength(5);
+    expect(fetch).toHaveBeenCalledTimes(5);
+  });
+  it('caps registrations per email address at 3 per hour across distinct IPs without calling Resend on excess', async () => {
+    const { env } = mockEnv();
+    const fetch = vi.fn(async () => Response.json({ id: 'email-id' })); vi.stubGlobal('fetch', fetch);
+    const from = (ip: string) => {
+      const request = registrationRequest({ email: 'victim@example.test' });
+      request.headers.set('CF-Connecting-IP', ip);
+      return request;
+    };
+    for (let i = 1; i <= 3; i++) {
+      expect((await worker.fetch(from(`192.0.2.${i}`), env, createExecutionContext())).status).toBe(200);
+    }
+    expect((await worker.fetch(from('192.0.2.4'), env, createExecutionContext())).status).toBe(429);
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
+  it.each([
+    ['cross-origin Origin', { Origin: 'https://evil.example' }],
+    ['null Origin', { Origin: 'null' }],
+    ['cross-site Sec-Fetch-Site without Origin', { 'Sec-Fetch-Site': 'cross-site' }],
+    ['same-origin Origin with cross-site Sec-Fetch-Site', { Origin: 'https://mcp.comparethecloud.net', 'Sec-Fetch-Site': 'cross-site' }],
+    ['neither Origin nor Sec-Fetch-Site', {}],
+  ])('rejects %s with 403 before touching QUOTA, KV or Resend', async (_label, extraHeaders) => {
+    const { env, get, put, quota } = mockEnv();
+    const fetch = vi.fn(); vi.stubGlobal('fetch', fetch);
+    const request = new Request('https://mcp.comparethecloud.net/register', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'CF-Connecting-IP': '192.0.2.1',
+        ...extraHeaders,
+      },
+      body: new URLSearchParams({
+        name: 'Test Person', email: 'person@example.test', org: 'Example Ltd',
+        use: 'A directory research assistant', terms: 'yes',
+      }).toString(),
+    });
+    const response = await worker.fetch(request, env, createExecutionContext());
+    expect(response.status).toBe(403);
+    expect(quota.getByName).not.toHaveBeenCalled();
+    expect(get).not.toHaveBeenCalled();
+    expect(put).not.toHaveBeenCalled();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+  it('accepts registration when Origin is absent but Sec-Fetch-Site is same-origin', async () => {
+    const { env } = mockEnv();
+    const fetch = vi.fn(async () => Response.json({ id: 'email-id' })); vi.stubGlobal('fetch', fetch);
+    const request = registrationRequest();
+    request.headers.delete('Origin');
+    request.headers.set('Sec-Fetch-Site', 'same-origin');
+    const response = await worker.fetch(request, env, createExecutionContext());
+    expect(response.status).toBe(200);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+  it('fails closed with 503 and sends no email when QUOTA throws', async () => {
+    const { env, quota } = mockEnv();
+    const fetch = vi.fn(); vi.stubGlobal('fetch', fetch);
+    quota.getByName.mockImplementation(() => { throw new Error('durable object unavailable'); });
+    const response = await worker.fetch(registrationRequest(), env, createExecutionContext());
+    expect(response.status).toBe(503);
+    expect(fetch).not.toHaveBeenCalled();
   });
 });

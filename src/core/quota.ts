@@ -18,10 +18,12 @@ const State = Schema.Struct({
   misses: Schema.Array(Schema.Number), pending: Schema.Array(Schema.Number), blockedUntil: Schema.Number,
 });
 type State = typeof State.Type;
-interface Decision { state: State; verdict: Verdict }
+const RegistrationState = Schema.Struct({ count: Schema.Number, expiresAt: Schema.Number });
+export type RegistrationVerdict = { ok: true } | { ok: false; retryAfter: number };
 type Storage = Pick<DurableObjectStorage, 'kv' | 'deleteAll' | 'getAlarm' | 'setAlarm'>;
 
 const decodeState = Schema.decodeUnknownOption(State);
+const decodeRegistration = Schema.decodeUnknownOption(RegistrationState);
 const dayOf = (now: number) => Math.floor(now / DAY_MS);
 const seconds = (ms: number) => Math.max(1, Math.ceil(ms / 1_000));
 /** The stored state brought up to `now`: a new day zeroes the daily counters and misses older than an hour
@@ -36,9 +38,15 @@ const current = (storage: Storage, now: number): State => {
  *  its last reservation. */
 const expiry = (state: State) => Math.max((state.day + 1) * DAY_MS, state.blockedUntil,
   ...state.misses.map(at => at + WINDOW_MS), ...state.pending.map(at => at + PENDING_MS));
+const nextExpiry = (storage: Storage) => {
+  const storedState = Option.getOrUndefined(decodeState(storage.kv.get('state')));
+  const storedRegistration = Option.getOrUndefined(decodeRegistration(storage.kv.get('registration')));
+  return Math.max(storedState ? expiry(storedState) : 0, storedRegistration ? storedRegistration.expiresAt : 0);
+};
 /** Every identity gets a Durable Object, and one-off addresses are most of them, so each one clears itself. */
-const scheduleCleanup = Effect.fn('scheduleCleanup')(function* (storage: Storage, state: State) {
-  const at = expiry(state);
+const scheduleCleanup = Effect.fn('scheduleCleanup')(function* (storage: Storage) {
+  const at = nextExpiry(storage);
+  if (at <= 0) return;
   const alarm = yield* Effect.promise(() => storage.getAlarm());
   if (alarm !== at) yield* Effect.promise(() => storage.setAlarm(at));
 });
@@ -47,18 +55,18 @@ const consume = Effect.fn('QuotaCounter.consume')(function* (storage: Storage, u
   const now = yield* Clock.currentTimeMillis;
   // Read, decide and write with no await in between: the synchronous kv API means no other request to
   // this object can run between the check and the increment, so concurrent calls cannot overspend.
-  const { state, verdict } = yield* Effect.sync((): Decision => {
+  const verdict = yield* Effect.sync((): Verdict => {
     const state = current(storage, now);
     // A block applies only under a quota that has one: an address blocked as anonymous while the connector list
     // was loading is not blocked once it is known to be a connector, where it would lock out everyone behind it.
-    if (quota.notFoundPerHour !== null && state.blockedUntil > now) return { state, verdict: { ok: false, quota: 'not_found_block', retryAfter: seconds(state.blockedUntil - now) } };
+    if (quota.notFoundPerHour !== null && state.blockedUntil > now) return { ok: false, quota: 'not_found_block', retryAfter: seconds(state.blockedUntil - now) };
     const checks: [QuotaName, number, number, number][] = [
       ['tool_calls', state.toolCalls, usage.toolCalls, quota.toolCalls],
       ['provider_profiles', state.providerProfiles, usage.providerProfiles, quota.providerProfiles],
       ['content_reads', state.contentReads, usage.contentReads, quota.contentReads],
     ];
     const over = checks.find(([, used, adding, limit]) => adding > 0 && used + adding > limit);
-    if (over) return { state, verdict: { ok: false, quota: over[0], retryAfter: seconds((state.day + 1) * DAY_MS - now) } };
+    if (over) return { ok: false, quota: over[0], retryAfter: seconds((state.day + 1) * DAY_MS - now) };
     // Each lookup reserves a not-found slot now, before its upstream call, so lookups admitted together (one
     // batch, or concurrent requests) cannot all pass the check and then all miss.
     const limit = quota.notFoundPerHour;
@@ -70,15 +78,15 @@ const consume = Effect.fn('QuotaCounter.consume')(function* (storage: Storage, u
       // reservation's life rather than a time that would not help.
       const frees = [...state.misses.map(at => at + WINDOW_MS), ...state.pending.map(at => at + PENDING_MS)].sort((a, b) => a - b);
       const freed = frees[excess - 1] ?? now + PENDING_MS;
-      return { state, verdict: { ok: false, quota: 'lookup_slots', retryAfter: seconds(freed - now) } };
+      return { ok: false, quota: 'lookup_slots', retryAfter: seconds(freed - now) };
     }
     const next = { ...state, toolCalls: state.toolCalls + usage.toolCalls,
       providerProfiles: state.providerProfiles + usage.providerProfiles, contentReads: state.contentReads + usage.contentReads,
       pending: reserving ? [...state.pending, ...Array<number>(usage.lookups).fill(now)] : state.pending };
     storage.kv.put('state', next);
-    return { state: next, verdict: reserving ? { ok: true, reservedAt: now } : { ok: true } };
+    return reserving ? { ok: true, reservedAt: now } : { ok: true };
   });
-  if (verdict.ok) yield* scheduleCleanup(storage, state);
+  if (verdict.ok) yield* scheduleCleanup(storage);
   return verdict;
 });
 
@@ -88,7 +96,7 @@ const settleLookup = Effect.fn('QuotaCounter.settleLookup')(function* (storage: 
   const limit = quota.notFoundPerHour;
   if (limit === null && !refund) return;
   const now = yield* Clock.currentTimeMillis;
-  const state = yield* Effect.sync(() => {
+  yield* Effect.sync(() => {
     const state = current(storage, now);
     // A call that served nothing (an upstream failure, invalid arguments) gives back its profile or content charge.
     const refunded = refund ? { ...state, providerProfiles: Math.max(0, state.providerProfiles - refund.providerProfiles),
@@ -100,9 +108,8 @@ const settleLookup = Effect.fn('QuotaCounter.settleLookup')(function* (storage: 
       ? { ...settled, misses: [], blockedUntil: now + BLOCK_MS }
       : { ...settled, misses };
     storage.kv.put('state', next);
-    return next;
   });
-  yield* scheduleCleanup(storage, state);
+  yield* scheduleCleanup(storage);
 });
 
 /** Give back what a request spent when the transport refused it before running any tool. */
@@ -119,17 +126,33 @@ const refund = Effect.fn('QuotaCounter.refund')(function* (storage: Storage, usa
   });
 });
 
+const consumeRegistration = Effect.fn('QuotaCounter.consumeRegistration')(function* (storage: Storage, windowMs: number, limit: number) {
+  const now = yield* Clock.currentTimeMillis;
+  // Read, decide and write with no await in between: synchronous kv storage serialises concurrent callers.
+  const verdict = yield* Effect.sync((): RegistrationVerdict => {
+    const stored = Option.getOrUndefined(decodeRegistration(storage.kv.get('registration')));
+    const active = stored && stored.expiresAt > now ? stored : { count: 0, expiresAt: now + windowMs };
+    if (active.count >= limit) return { ok: false, retryAfter: seconds(active.expiresAt - now) };
+    storage.kv.put('registration', { count: active.count + 1, expiresAt: active.expiresAt });
+    return { ok: true };
+  });
+  if (verdict.ok) yield* scheduleCleanup(storage);
+  return verdict;
+});
+
 const cleanup = Effect.fn('QuotaCounter.alarm')(function* (storage: Storage) {
   const now = yield* Clock.currentTimeMillis;
-  const stored = Option.getOrUndefined(decodeState(storage.kv.get('state')));
-  if (stored && expiry(stored) > now) return yield* scheduleCleanup(storage, stored);
+  if (nextExpiry(storage) > now) return yield* scheduleCleanup(storage);
   yield* Effect.promise(() => storage.deleteAll());
 });
 
-/** Daily quota and not-found counter for one caller bucket (`ip:`, `k:` and later `u:`), addressed by name. */
+/** Daily quota and not-found counter for one caller bucket (`ip:`, `k:`, `u:`, `reg:ip:`, `reg:email:`), addressed by name. */
 export class QuotaCounter extends DurableObject<Env> {
   consume(usage: Usage, quota: Quota): Promise<Verdict> {
     return Effect.runPromise(consume(this.ctx.storage, usage, quota));
+  }
+  consumeRegistration(windowMs: number, limit: number): Promise<RegistrationVerdict> {
+    return Effect.runPromise(consumeRegistration(this.ctx.storage, windowMs, limit));
   }
   settleLookup(missed: boolean, quota: Quota, reservedAt?: number, refund?: Refund): Promise<void> {
     return Effect.runPromise(settleLookup(this.ctx.storage, missed, quota, reservedAt, refund));
