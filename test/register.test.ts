@@ -119,6 +119,22 @@ describe('registration', () => {
     expect(JSON.parse(otherKey![1])).toMatchObject({ status: 'revoked' });
     expect(JSON.parse(values.get('email:person@example.test')!)).toEqual([firstHash, failedHash]);
   });
+  it('revokes the new key and does not send email when saving the email list fails', async () => {
+    const { env, values, put } = mockEnv();
+    const basePut = put.getMockImplementation()!;
+    put.mockImplementation(async (name, value, options) => {
+      if (name === 'email:person@example.test') throw new Error('kv write failed');
+      return basePut(name, value, options);
+    });
+    const fetch = vi.fn(async () => Response.json({ id: 'email-id' })); vi.stubGlobal('fetch', fetch);
+    const response = await worker.fetch(registrationRequest(), env, createExecutionContext());
+    expect(response.status).toBe(500);
+    expect(fetch).not.toHaveBeenCalled();
+    const keyEntries = [...values.entries()].filter(([name]) => name.startsWith('key:'));
+    expect(keyEntries).toHaveLength(1);
+    expect(JSON.parse(keyEntries[0]![1])).toMatchObject({ status: 'revoked' });
+    expect(values.get('email:person@example.test')).toBeUndefined();
+  });
   it('fails closed with 503 when an existing email hash record is corrupt', async () => {
     const { env, values } = mockEnv();
     values.set('email:person@example.test', 'corrupt-value');

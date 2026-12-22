@@ -11,9 +11,9 @@ const revokeRecordScript = 'let text = ""; for await (const part of process.stdi
 console.log(`# Review and run these commands from the repository root. No requests have been sent.
 # Deny the email bucket first so active, cached and historical orphaned keys are blocked (a KV ban can take a minute or so to spread), even if a record is missing or unreadable.
 sh <<'EOF'
-npx wrangler kv key put ${quote(denyKey)} 'revoked' --binding MCP_KEYS --remote || exit 1
+npx wrangler kv key put ${quote(denyKey)} 'revoked' --binding MCP_KEYS --remote </dev/null || exit 1
 # Read every recorded hash for this email (legacy single hash or JSON array) and revoke each key record while preserving its details.
-ctc_email_value=$(npx wrangler kv key get ${quote(`email:${email}`)} --binding MCP_KEYS --remote --text) || exit 1
+ctc_email_value=$(npx wrangler kv key get ${quote(`email:${email}`)} --binding MCP_KEYS --remote --text </dev/null) || exit 1
 ctc_key_hashes=$(printf '%s' "$ctc_email_value" | node --input-type=module -e ${quote(parseHashesScript)}) || exit 1
 printf '%s\\n' "$ctc_key_hashes" | {
   ctc_revoke_failed=0
@@ -32,5 +32,5 @@ printf '%s\\n' "$ctc_key_hashes" | {
 } || exit 1
 EOF
 # To allow the legitimate owner to use a replacement key later, remove the email bucket deny entry once all compromised keys are revoked.
-# Warning: keys issued before key-list tracking was deployed may not be on ${`email:${email}`} and will work again once the ban is removed.
+# Warning: any key missing from the list (for example older keys or keys issued at the same moment) will work again once the ban is lifted.
 # npx wrangler kv key delete ${quote(denyKey)} --binding MCP_KEYS --remote`);

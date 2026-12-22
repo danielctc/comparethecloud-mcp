@@ -93,8 +93,8 @@ export const register = Effect.fn('register')(function* (request: Request, env: 
     createdAt, tier: 'registered', status: 'active' };
   const hashes = existingHashes.includes(hash) ? existingHashes : [...existingHashes, hash];
   yield* writeKey(env, hash, record);
-  yield* storage(() => env.MCP_KEYS.put(emailKey, JSON.stringify(hashes)));
-  yield* sendKey(env, details.email, key).pipe(
+  yield* storage(() => env.MCP_KEYS.put(emailKey, JSON.stringify(hashes))).pipe(
+    Effect.andThen(sendKey(env, details.email, key)),
     Effect.catch(error => writeKey(env, hash, { ...record, status: 'revoked' }).pipe(
       Effect.andThen(Effect.fail(error)),
     )),

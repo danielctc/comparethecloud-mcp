@@ -208,7 +208,11 @@ it.each([
   expect(script.toLowerCase()).not.toContain('immediately');
   expect(script).toContain(`deny:k:${emailHash}`);
   expect(script).toContain(`wrangler kv key delete 'deny:k:${emailHash}' --binding MCP_KEYS --remote`);
-  expect(script).toMatch(/before.*may not be on.*will work again/i);
+  expect(script).toMatch(/missing from the list.*same moment.*will work again/i);
+  const shBody = script.match(/sh <<'EOF'\n([\s\S]*?)\nEOF/)?.[1] ?? '';
+  const wranglerLines = shBody.split('\n').filter(line => line.includes('npx wrangler '));
+  expect(wranglerLines).toHaveLength(4);
+  for (const line of wranglerLines) expect(line).toContain('</dev/null');
   expect(JSON.parse(values.get(`key:${hashOne}`)!)).toEqual({ ...record, status: 'revoked' });
   if (mode === 'array') expect(JSON.parse(values.get(`key:${hashTwo}`)!)).toEqual({ ...record, status: 'revoked' });
   expect(values.get(`deny:k:${emailHash}`)).toBeDefined();
@@ -218,6 +222,17 @@ it.each([
     expect((await worker.fetch(request('/mcp', { headers: { Authorization: `Bearer ${keyTwo}` } }), env, createExecutionContext())).status).toBe(401);
   }
   expect((await worker.fetch(request('/mcp', { headers: { Authorization: `Bearer ${orphanedKey}` } }), env, createExecutionContext())).status).toBe(403);
+});
+
+it('never prints an email address outside single quotes in revoke-key.mjs output', () => {
+  const trickyEmail = 'a`id`$(whoami)@example.test';
+  const script = execFileSync(process.execPath, ['scripts/revoke-key.mjs', trickyEmail], { encoding: 'utf8' });
+  const quotedEmailKey = `'email:${trickyEmail}'`;
+  expect(script).toContain(`npx wrangler kv key get ${quotedEmailKey} --binding MCP_KEYS --remote --text </dev/null`);
+  const withoutQuotedEmail = script.replaceAll(quotedEmailKey, '');
+  expect(withoutQuotedEmail).not.toContain(trickyEmail);
+  expect(withoutQuotedEmail).not.toContain('`id`');
+  expect(withoutQuotedEmail).not.toContain('$(whoami)');
 });
 
 it('sets deny:k:<sha256(email)> first and revokes remaining readable keys even when a key record is missing or unreadable', async () => {
