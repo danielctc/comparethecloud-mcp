@@ -1,4 +1,5 @@
 import { Schema } from 'effect';
+import { CONTENT_TYPES } from './shared';
 
 const optionalText = Schema.optional(Schema.NullOr(Schema.String));
 const optionalFlag = Schema.optional(Schema.NullOr(Schema.Boolean));
@@ -30,7 +31,7 @@ export const Stats = Schema.StructWithRest(Schema.Struct({ categories: Schema.Ar
   count: Schema.Number, name: Schema.String, slug: Schema.String,
 })) }), [Schema.JsonObject]);
 const ContentFields = {
-  type: Schema.Literals(['article', 'news', 'opinion']), slug: Schema.String,
+  type: Schema.Literals(CONTENT_TYPES), slug: Schema.String,
   // www sends an author as { name, slug } for articles and opinions, a plain string or null for news.
   title: Schema.String, summary: optionalText, author: Schema.optional(Schema.NullOr(Schema.Union([Schema.String, Schema.Struct({ name: Schema.String, slug: optionalText })]))),
   publishedAt: optionalText, url: Schema.String,

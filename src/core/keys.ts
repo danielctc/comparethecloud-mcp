@@ -3,6 +3,7 @@ import type { Env, Caller } from '../env';
 import { anonymousBucket, inRanges, type Cidr } from './ip';
 import { QUOTAS, type LimitProfile } from './limits';
 import { identifyBearer, oauthEnabled, type AuthUnavailable } from './oauth';
+import { sha256Hex } from './shared';
 
 export const KeyRecord = Schema.Struct({
   name: Schema.String, email: Schema.String, org: Schema.String, use: Schema.String,
@@ -16,8 +17,7 @@ export const storage = <A>(operation: () => Promise<A>) => Effect.tryPromise({
   try: operation, catch: () => new StorageError({}),
 });
 export const hashKey = Effect.fn('hashKey')(function* (key: string) {
-  const digest = yield* storage(() => crypto.subtle.digest('SHA-256', new TextEncoder().encode(key)));
-  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+  return yield* storage(() => sha256Hex(key));
 });
 /** Read a JSON record from KV: null when missing, CorruptRecord when unreadable, so a limiter never fails open. */
 export const readJson = Effect.fn('readJson')(function* <S extends Schema.Top>(env: Env, key: string, schema: S) {

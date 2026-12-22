@@ -4,11 +4,12 @@ import { escapeHtml } from '../html';
 import { readUpTo } from './body';
 import { anonymousBucket } from './ip';
 import { generateKey, hashKey, readJson, storage, writeKey, type KeyRecord } from './keys';
+import { EMAIL_PATTERN } from './shared';
 
 const length = (min: number, max: number) => Schema.String.check(Schema.isMinLength(min), Schema.isMaxLength(max));
 const Registration = Schema.Struct({
   name: length(2, 80),
-  email: length(3, 254).check(Schema.isPattern(/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/)),
+  email: length(3, 254).check(Schema.isPattern(EMAIL_PATTERN)),
   org: length(0, 200), use: length(10, 500), terms: Schema.Literal(true),
 });
 const Counter = Schema.Struct({ count: Schema.Number, expiresAt: Schema.Number });
