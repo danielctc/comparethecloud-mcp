@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { Effect } from 'effect';
 import worker from '../src/index';
+import { readUpTo } from '../src/core/body';
 import { hashKey, resetLegacyKeyCache, type KeyRecord } from '../src/core/keys';
 import { CONSULTANT_URL, CONTACT_URL } from '../src/core/limits';
 import { resetConnectorCache } from '../src/core/connectors';
@@ -335,4 +336,29 @@ it('re-checks the address deny list in authorise when the pre-read deny check fa
   expect(response.status).toBe(403);
   expect(await response.json()).toEqual({ error: 'denied', contact: CONTACT_URL });
   expect(error).toHaveBeenCalledWith('deny_list_unavailable');
+});
+
+const streamOf = (chunks: Uint8Array[]) => new ReadableStream<Uint8Array>({
+  start(controller) {
+    for (const chunk of chunks) controller.enqueue(chunk);
+    controller.close();
+  },
+});
+
+it('decodes empty, single-chunk and multi-chunk UTF-8 streams in readUpTo', async () => {
+  const utf8 = new TextEncoder();
+  expect(await Effect.runPromise(readUpTo(null, 64))).toBe('');
+  expect(await Effect.runPromise(readUpTo(streamOf([]), 64))).toBe('');
+  // Single-chunk subarray view verifies zero-copy decoding respects byteOffset and byteLength.
+  const padded = utf8.encode('xx{"text":"café 😀"}yy');
+  const slice = padded.subarray(2, padded.byteLength - 2);
+  expect(await Effect.runPromise(readUpTo(streamOf([slice]), 64))).toBe('{"text":"café 😀"}');
+  // Multi-chunk stream split right through the 4-byte emoji UTF-8 sequence.
+  const emojiBytes = utf8.encode('{"emoji":"😀"}');
+  const split = emojiBytes.indexOf(0xf0) + 2;
+  const multi = streamOf([emojiBytes.subarray(0, split), emojiBytes.subarray(split)]);
+  expect(await Effect.runPromise(readUpTo(multi, 64))).toBe('{"emoji":"😀"}');
+  // Exceeding the byte cap fails with BodyTooLarge.
+  const failed = await Effect.runPromise(Effect.flip(readUpTo(streamOf([utf8.encode('12345'), utf8.encode('6')]), 5)));
+  expect(failed._tag).toBe('BodyTooLarge');
 });

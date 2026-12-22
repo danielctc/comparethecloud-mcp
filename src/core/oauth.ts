@@ -206,8 +206,9 @@ const loadJwks = Effect.fnUntraced(function* (force: boolean) {
   return jwks ?? (yield* new AuthUnavailable({}));
 });
 
+const encoder = new TextEncoder();
 const sha256 = (token: string) => Effect.promise(async () => {
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(token));
+  const digest = await crypto.subtle.digest('SHA-256', encoder.encode(token));
   return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
 });
 

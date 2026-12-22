@@ -108,3 +108,51 @@ it('serves only the exact OpenAI challenge token when configured', async () => {
   expect(response.headers.get('Content-Type')).toMatch(/^text\/plain/);
   expect(await response.text()).toBe(env.OPENAI_APPS_CHALLENGE);
 });
+
+it('dispatches a JSON-RPC POST without cloning the request while preserving headers and payload', async () => {
+  const { env } = mockEnv();
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ total: 42, categories: [{ name: 'Cloud', slug: 'cloud', count: 4 }] })));
+  const post = request('/mcp', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream',
+      'Mcp-Protocol-Version': '2025-11-25',
+      Origin: 'https://claude.ai',
+      Host: 'mcp.comparethecloud.net',
+      'CF-Connecting-IP': '192.0.2.31',
+    },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'directory_stats', arguments: {} } }),
+  });
+  const cloneSpy = vi.spyOn(post, 'clone');
+  const response = await worker.fetch(post, env, createExecutionContext());
+  expect(cloneSpy).not.toHaveBeenCalled();
+  expect(response.status).toBe(200);
+  expect(response.headers.get('X-CTC-Tier')).toBe('anonymous');
+  const text = await response.text();
+  expect(text).toContain('"id":7');
+  expect(text).toContain('total: 42');
+});
+
+it('leaves non-JSON POST and GET requests on /mcp untouched', async () => {
+  const { env } = mockEnv();
+  const nonJson = request('/mcp', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'text/plain',
+      Accept: 'application/json, text/event-stream',
+      Host: 'mcp.comparethecloud.net',
+      'CF-Connecting-IP': '192.0.2.32',
+    },
+    body: 'plain text body',
+  });
+  const nonJsonResponse = await worker.fetch(nonJson, env, createExecutionContext());
+  expect(nonJsonResponse.status).toBe(415);
+  expect(nonJson.bodyUsed).toBe(false);
+  const getReq = request('/mcp', {
+    method: 'GET',
+    headers: { Accept: 'application/json', Host: 'mcp.comparethecloud.net', 'CF-Connecting-IP': '192.0.2.32' },
+  });
+  const getResponse = await worker.fetch(getReq, env, createExecutionContext());
+  expect(getResponse.status).toBe(405);
+});

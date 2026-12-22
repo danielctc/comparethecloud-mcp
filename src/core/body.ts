@@ -1,5 +1,7 @@
 import { Effect, Schema } from 'effect';
 
+const decoder = new TextDecoder();
+
 export class BodyUnreadable extends Schema.TaggedError<BodyUnreadable>()('BodyUnreadable', {}) {}
 export class BodyTooLarge extends Schema.TaggedError<BodyTooLarge>()('BodyTooLarge', {}) {}
 /** Read a body up to a byte cap, so a chunked body without Content-Length is bounded as well. Past the cap
@@ -27,8 +29,10 @@ export const readUpTo = Effect.fn('readUpTo')(function* (
     }
     chunks.push(value);
   }
+  if (chunks.length === 0) return '';
+  if (chunks.length === 1) return decoder.decode(chunks[0]);
   const bytes = new Uint8Array(size);
   let offset = 0;
   for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
-  return new TextDecoder().decode(bytes);
+  return decoder.decode(bytes);
 });

@@ -47,8 +47,13 @@ const SNIPPET = 280;
 /** Cut at a code point, never inside a surrogate pair, so the JSON stays valid UTF-16 for every client. */
 const snippet = (text: string) => {
   if (text.length <= SNIPPET) return text;
-  const points = Array.from(text);
-  return points.length > SNIPPET ? `${points.slice(0, SNIPPET).join('')}…` : text;
+  let index = 0;
+  let count = 0;
+  while (index < text.length && count < SNIPPET) {
+    index += text.codePointAt(index)! > 0xffff ? 2 : 1;
+    count += 1;
+  }
+  return index < text.length ? `${text.slice(0, index)}…` : text;
 };
 const summary = (hit: Record<string, unknown>) => Object.fromEntries(Object.entries(hit)
   .filter(([key]) => key !== 'services')
@@ -190,19 +195,37 @@ export const chargeOf = (name: unknown, args: unknown) => {
   };
 };
 const ToolNameSchema = Schema.Literals(Object.keys(toolTitles) as ToolName[]);
+const decodeToolName = Schema.decodeUnknownEffect(ToolNameSchema);
+const inputValidators: Record<ToolName, z.ZodType<ToolInput>> = {
+  search_providers: z.object(definitions.search_providers.inputSchema),
+  get_provider: z.object(definitions.get_provider.inputSchema),
+  similar_providers: z.object(definitions.similar_providers.inputSchema),
+  list_categories: z.object(definitions.list_categories.inputSchema),
+  directory_stats: z.object(definitions.directory_stats.inputSchema),
+  search_content: z.object(definitions.search_content.inputSchema),
+  get_content: z.object(definitions.get_content.inputSchema),
+  search: z.object(definitions.search.inputSchema),
+  fetch: z.object(definitions.fetch.inputSchema),
+  site_guide: z.object(definitions.site_guide.inputSchema),
+};
+const outputValidators: Partial<Record<ToolName, z.ZodType>> = Object.fromEntries(
+  (Object.keys(definitions) as ToolName[]).flatMap(name => {
+    const definition: { description: string; outputSchema?: Record<string, z.ZodType> } = definitions[name];
+    return definition.outputSchema ? [[name, z.object(definition.outputSchema).strict()]] : [];
+  }),
+);
 export const callTool = Effect.fn('callTool')(function* (name: string, args: unknown, context: UpstreamContext) {
   context.onDispatch?.();
   return yield* Effect.gen(function* () {
-    const tool = yield* Schema.decodeUnknownEffect(ToolNameSchema)(name);
+    const tool = yield* decodeToolName(name);
     const { reply, missed } = yield* Effect.gen(function* () {
-      const parsed = z.object(definitions[tool].inputSchema).safeParse(args);
+      const parsed = inputValidators[tool].safeParse(args);
       if (!parsed.success) return { reply: result('Invalid tool arguments. Check the tool input schema.', { error: 'invalid_arguments' }, true), missed: false };
       const outcome = yield* attempt(tool, parsed.data, context);
       // The tools/call handler bypasses the SDK's output validation, so a declared output schema is enforced here:
       // a result that drifts from what tools/list advertises is an internal error, never a silent mismatch.
-      const definition: { description: string; inputSchema: Record<string, z.ZodType>; outputSchema?: Record<string, z.ZodType> } = definitions[tool];
-      const output = definition.outputSchema;
-      if (output && !outcome.reply.isError && !z.object(output).strict().safeParse(outcome.reply.structuredContent).success) {
+      const outputValidator = outputValidators[tool];
+      if (outputValidator && !outcome.reply.isError && !outputValidator.safeParse(outcome.reply.structuredContent).success) {
         console.error('output_schema_mismatch', tool);
         return { reply: result(INTERNAL_ERROR, { error: 'internal_error' }, true), missed: outcome.missed };
       }

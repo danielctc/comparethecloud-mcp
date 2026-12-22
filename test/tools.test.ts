@@ -208,3 +208,29 @@ it('never cuts a description inside a surrogate pair', async () => {
   const snippet = (response.structuredContent.hits as { description: string }[])[0]!.description;
   expect(snippet).toBe(`${'a'.repeat(279)}😀…`);
 });
+
+it.each([
+  ['279 ASCII chars plus one 4-byte emoji (280 code points, 281 UTF-16 units)', `${'a'.repeat(279)}😀`, `${'a'.repeat(279)}😀`],
+  ['280 4-byte emojis (280 code points, 560 UTF-16 units)', '😀'.repeat(280), '😀'.repeat(280)],
+  ['280 4-byte emojis plus one trailing char (281 code points)', `${'😀'.repeat(280)}x`, `${'😀'.repeat(280)}…`],
+])('respects exact 280 code-point boundaries for %s', async (_label, description, expected) => {
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ hits: [{ name: 'Example', slug: 'example', description }], estimatedTotalHits: 1 })));
+  const response = await Effect.runPromise(runTool('search_providers', { q: 'cloud' }, context()));
+  const text = (response.structuredContent.hits as { description: string }[])[0]!.description;
+  expect(text).toBe(expected);
+});
+
+it('reuses precompiled tool validators consistently across unknown, invalid and valid calls', async () => {
+  const fetch = vi.fn(async () => Response.json(fixtures.search_providers));
+  vi.stubGlobal('fetch', fetch);
+  const unknown = await Effect.runPromise(callTool('nonexistent_tool', {}, context()));
+  expect(unknown.isError).toBe(true);
+  expect(unknown.structuredContent).toEqual({ error: 'unknown_tool' });
+  const invalid = await Effect.runPromise(callTool('search_providers', { q: '' }, context()));
+  expect(invalid.isError).toBe(true);
+  expect(invalid.structuredContent).toEqual({ error: 'invalid_arguments' });
+  expect(fetch).not.toHaveBeenCalled();
+  const valid = await Effect.runPromise(callTool('search_providers', { q: 'cloud' }, context()));
+  expect(valid.isError).toBeUndefined();
+  expect(fetch).toHaveBeenCalledTimes(1);
+});

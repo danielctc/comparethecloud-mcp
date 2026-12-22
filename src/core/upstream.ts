@@ -60,6 +60,16 @@ export const requestUpstream = Effect.fn('requestUpstream')(function* (
   return { response, remember, forget };
 });
 
+const decoders = new WeakMap<object, (input: unknown) => Effect.Effect<unknown, unknown>>();
+const decoderFor = <S extends Schema.Constraint>(schema: S) => {
+  let decode = decoders.get(schema);
+  if (!decode) {
+    decode = Schema.decodeUnknownEffect(schema) as (input: unknown) => Effect.Effect<unknown, unknown>;
+    decoders.set(schema, decode);
+  }
+  return decode as ReturnType<typeof Schema.decodeUnknownEffect<S>>;
+};
+
 export const upstreamJson = Effect.fn('upstreamJson')(function* <S extends Schema.Constraint>(
   context: UpstreamContext, path: string, schema: S, body?: unknown,
 ) {
@@ -68,7 +78,7 @@ export const upstreamJson = Effect.fn('upstreamJson')(function* <S extends Schem
     try: () => response.json(),
     catch: () => new UpstreamError({ status: 0, message: 'Upstream returned invalid JSON.' }),
   }).pipe(Effect.tapError(() => Effect.sync(forget)));
-  return yield* Schema.decodeUnknownEffect(schema)(value).pipe(
+  return yield* decoderFor(schema)(value).pipe(
     Effect.mapError(() => new UpstreamError({ status: 0, message: 'Upstream returned an unexpected response shape.' })),
     Effect.tapError(() => Effect.sync(forget)),
     Effect.tap(() => Effect.sync(remember)),

@@ -15,15 +15,25 @@ export class CorruptRecord extends Schema.TaggedError<CorruptRecord>()('CorruptR
 export const storage = <A>(operation: () => Promise<A>) => Effect.tryPromise({
   try: operation, catch: () => new StorageError({}),
 });
+const encoder = new TextEncoder();
+const jsonDecoders = new WeakMap<object, (input: unknown) => Effect.Effect<unknown, unknown>>();
+const jsonDecoderFor = <S extends Schema.Top>(schema: S) => {
+  let decode = jsonDecoders.get(schema);
+  if (!decode) {
+    decode = Schema.decodeUnknownEffect(Schema.fromJsonString(schema)) as (input: unknown) => Effect.Effect<unknown, unknown>;
+    jsonDecoders.set(schema, decode);
+  }
+  return decode as (input: unknown) => Effect.Effect<S['Type'], Schema.SchemaError, S['DecodingServices']>;
+};
 export const hashKey = Effect.fn('hashKey')(function* (key: string) {
-  const digest = yield* storage(() => crypto.subtle.digest('SHA-256', new TextEncoder().encode(key)));
+  const digest = yield* storage(() => crypto.subtle.digest('SHA-256', encoder.encode(key)));
   return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
 });
 /** Read a JSON record from KV: null when missing, CorruptRecord when unreadable, so a limiter never fails open. */
 export const readJson = Effect.fn('readJson')(function* <S extends Schema.Top>(env: Env, key: string, schema: S) {
   const raw = yield* storage(() => env.MCP_KEYS.get(key));
   if (raw === null) return null;
-  return yield* Schema.decodeUnknownEffect(Schema.fromJsonString(schema))(raw).pipe(
+  return yield* jsonDecoderFor(schema)(raw).pipe(
     Effect.mapError(() => new CorruptRecord({ key })),
   );
 });
