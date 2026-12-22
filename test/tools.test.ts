@@ -208,3 +208,54 @@ it('never cuts a description inside a surrogate pair', async () => {
   const snippet = (response.structuredContent.hits as { description: string }[])[0]!.description;
   expect(snippet).toBe(`${'a'.repeat(279)}😀…`);
 });
+
+it.each([
+  ['search_providers.category', 'search_providers', { q: 'cloud', category: 'c'.repeat(201) }],
+  ['search_providers.location', 'search_providers', { q: 'cloud', location: 'l'.repeat(201) }],
+  ['list_categories.query', 'list_categories', { query: 'q'.repeat(201) }],
+] as const)('rejects oversized %s above 200 characters before calling upstream', async (_label, name, args) => {
+  const fetch = vi.fn(); vi.stubGlobal('fetch', fetch);
+  const response = await Effect.runPromise(callTool(name, args, context()));
+  expect(response.isError).toBe(true);
+  expect(response.structuredContent.error).toBe('invalid_arguments');
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it('accepts legitimate category, location and facet query strings up to 200 characters', async () => {
+  const fetch = vi.fn(async (url: URL) => Response.json(url.pathname === '/api/search-facets' ? fixtures.list_categories : fixtures.search_providers));
+  vi.stubGlobal('fetch', fetch);
+  const providers = await Effect.runPromise(callTool('search_providers', {
+    q: 'cloud',
+    category: "Cloud & Managed Hosting - UK's Best",
+    location: 'Stratford-upon-Avon',
+  }, context()));
+  expect(providers.isError).toBeUndefined();
+  const categories = await Effect.runPromise(callTool('list_categories', { query: 'c'.repeat(200) }, context()));
+  expect(categories.isError).toBeUndefined();
+  expect(fetch).toHaveBeenCalledTimes(2);
+});
+
+it.each([
+  ['slash', 'acme/cloud'],
+  ['colon', 'acme:cloud'],
+  ['query delimiter', 'acme?x=1'],
+  ['fragment delimiter', 'acme#top'],
+  ['space', 'acme cloud'],
+  ['nul control character', 'acme\x00cloud'],
+  ['newline control character', 'acme\ncloud'],
+  ['carriage return', 'acme\rcloud'],
+  ['tab', 'acme\tcloud'],
+  ['DEL control character', 'acme\x7fcloud'],
+] as const)('rejects slug containing %s across get_provider, similar_providers and get_content', async (_label, badSlug) => {
+  const fetch = vi.fn(); vi.stubGlobal('fetch', fetch);
+  for (const [name, args] of [
+    ['get_provider', { slug: badSlug }],
+    ['similar_providers', { slug: badSlug }],
+    ['get_content', { type: 'article', slug: badSlug }],
+  ] as const) {
+    const response = await Effect.runPromise(callTool(name, args, context()));
+    expect(response.isError, `${name}:${_label}`).toBe(true);
+    expect(response.structuredContent.error, `${name}:${_label}`).toBe('invalid_arguments');
+  }
+  expect(fetch).not.toHaveBeenCalled();
+});
