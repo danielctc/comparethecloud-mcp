@@ -109,6 +109,15 @@ it('serves only the exact OpenAI challenge token when configured', async () => {
   expect(await response.text()).toBe(env.OPENAI_APPS_CHALLENGE);
 });
 
+it('aliases GET /logo.png to /logo-512.png when fetching static assets', async () => {
+  const { env } = mockEnv();
+  const response = await worker.fetch(request('/logo.png'), env, createExecutionContext());
+  expect(response.status).toBe(200);
+  expect(env.ASSETS.fetch).toHaveBeenCalledTimes(1);
+  const forwarded = vi.mocked(env.ASSETS.fetch).mock.calls[0]![0] as Request;
+  expect(new URL(forwarded.url).pathname).toBe('/logo-512.png');
+});
+
 it('dispatches a JSON-RPC POST without cloning the request while preserving headers and payload', async () => {
   const { env } = mockEnv();
   vi.stubGlobal('fetch', vi.fn(async () => Response.json({ total: 42, categories: [{ name: 'Cloud', slug: 'cloud', count: 4 }] })));
