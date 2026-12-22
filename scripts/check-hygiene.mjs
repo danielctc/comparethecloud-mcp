@@ -4,7 +4,11 @@ import { spawnSync } from 'node:child_process';
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, extname, resolve } from 'node:path';
 
-const TEXT_EXTENSIONS = new Set(['.ts', '.js', '.mjs', '.css', '.html', '.svg', '.json', '.txt', '.md', '.xml']);
+const BINARY_EXTENSIONS = new Set([
+  '.png', '.jpg', '.jpeg', '.gif', '.webp', '.avif', '.ico',
+  '.mp4', '.webm', '.mov', '.mp3', '.wav', '.ogg',
+  '.pdf', '.woff', '.woff2', '.ttf', '.otf', '.eot', '.zip', '.gz',
+]);
 
 const version = '8.30.1';
 const checksums = {
@@ -39,7 +43,7 @@ const snapshot = await mkdtemp(resolve('.cache/hygiene-'));
 try {
   for (const file of new Set(files)) {
     const destination = resolve(snapshot, file); await mkdir(dirname(destination), { recursive: true }); await cp(file, destination);
-    if (/^(src|public)\//.test(file) && TEXT_EXTENSIONS.has(extname(file).toLowerCase())) {
+    if (/^(src|public)\//.test(file) && !BINARY_EXTENSIONS.has(extname(file).toLowerCase())) {
       const text = await readFile(file, 'utf8');
       assert.ok(!/purple/i.test(text), `Disallowed colour word in ${file}`);
       for (const match of text.matchAll(/#([a-f\d]{6}|[a-f\d]{3})\b/gi)) {
