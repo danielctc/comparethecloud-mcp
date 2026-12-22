@@ -39,7 +39,7 @@
         "brandColor": "#1A507B",
         "composerIcon": "./assets/icon.png",
         "logo": "./assets/logo.png",
-        "logoDark": "./assets/logo-dark.png"
+        "logoDark": "./assets/logo.png"
       },
       "onboardingSkill": "./skills/get-started/SKILL.md"
     }
