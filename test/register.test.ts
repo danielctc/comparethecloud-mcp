@@ -174,4 +174,38 @@ describe('registration', () => {
     vi.stubGlobal('fetch', vi.fn(async () => Response.json({ id: 'email-id' })));
     expect((await worker.fetch(registrationRequest(), env, createExecutionContext())).status).toBe(200);
   });
+  it('refuses a banned IPv4 address with 403 before reading reg:, writing keys, or emailing', async () => {
+    const { env, values, get, put } = mockEnv();
+    values.set('deny:ip:192.0.2.1', 'abuse ban');
+    const fetch = vi.fn(); vi.stubGlobal('fetch', fetch);
+    const response = await worker.fetch(registrationRequest(), env, createExecutionContext());
+    expect(response.status).toBe(403);
+    expect(await response.text()).toContain('Access from this network is not permitted.');
+    expect(get.mock.calls.map(([key]) => key)).toEqual(['deny:ip:192.0.2.1']);
+    expect(put).not.toHaveBeenCalled();
+    expect(fetch).not.toHaveBeenCalled();
+    expect([...values.keys()]).toEqual(['deny:ip:192.0.2.1']);
+  });
+  it('refuses a banned IPv6 /64 prefix with 403 without minting a key or emailing', async () => {
+    const { env, values, put } = mockEnv();
+    values.set('deny:ip:2001:db8:5:5::', 'abuse ban');
+    const fetch = vi.fn(); vi.stubGlobal('fetch', fetch);
+    const request = registrationRequest();
+    request.headers.set('CF-Connecting-IP', '2001:db8:5:5::42');
+    const response = await worker.fetch(request, env, createExecutionContext());
+    expect(response.status).toBe(403);
+    expect(put).not.toHaveBeenCalled();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+  it('fails closed with 503 when the KV deny list cannot be read', async () => {
+    const { env, get, put } = mockEnv();
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    get.mockRejectedValue(new Error('KV unavailable'));
+    const fetch = vi.fn(); vi.stubGlobal('fetch', fetch);
+    const response = await worker.fetch(registrationRequest(), env, createExecutionContext());
+    expect(response.status).toBe(503);
+    expect(put).not.toHaveBeenCalled();
+    expect(fetch).not.toHaveBeenCalled();
+    expect(error).toHaveBeenCalledWith('deny_list_unavailable');
+  });
 });
