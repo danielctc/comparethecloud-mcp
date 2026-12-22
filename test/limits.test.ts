@@ -336,3 +336,65 @@ it('re-checks the address deny list in authorise when the pre-read deny check fa
   expect(await response.json()).toEqual({ error: 'denied', contact: CONTACT_URL });
   expect(error).toHaveBeenCalledWith('deny_list_unavailable');
 });
+
+it('passes cacheTtl 60 on every deny-list KV read', async () => {
+  const { values, get, send } = setup();
+  const hash = await Effect.runPromise(hashKey(key));
+  const identity = await Effect.runPromise(hashKey(record.email));
+  values.set(`key:${hash}`, JSON.stringify(record));
+
+  expect((await send(post({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }))).status).toBe(200);
+  expect(get).toHaveBeenCalledWith('deny:ip:192.0.2.20', { cacheTtl: 60 });
+
+  get.mockClear();
+  expect((await send(post({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }, { Authorization: `Bearer ${key}` }))).status).toBe(200);
+  expect(get).toHaveBeenCalledWith('deny:ip:192.0.2.20', { cacheTtl: 60 });
+  expect(get).toHaveBeenCalledWith(`deny:k:${identity}`, { cacheTtl: 60 });
+  // Non-deny reads stay uncached so revocations are seen immediately on miss.
+  expect(get).toHaveBeenCalledWith(`key:${hash}`);
+});
+
+it('skips loading connectors:openai on cold-start authenticated requests that hit the credential cache', async () => {
+  const { env, values, get, send } = setup();
+  env.OPENAI_CONNECTOR_RANGES_URL = 'https://openai.com/chatgpt-connectors.json';
+  values.set('connectors:openai', JSON.stringify({ fetchedAt: Date.parse('2026-11-13T18:00:00Z'), prefixes: ['100.31.168.162/32'] }));
+  const hash = await Effect.runPromise(hashKey(key));
+  values.set(`key:${hash}`, JSON.stringify(record));
+  const keyed = { Authorization: `Bearer ${key}` };
+
+  // Warm the legacy key cache once, then reset the connector cache to simulate a cold connector isolate.
+  expect((await send(post({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }, keyed))).status).toBe(200);
+  resetConnectorCache();
+  get.mockClear();
+
+  expect((await send(post({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }, keyed))).status).toBe(200);
+  expect(get.mock.calls.map(([kvKey]) => kvKey)).not.toContain('connectors:openai');
+});
+
+it('loads connectors lazily on uncached legacy key lookups so connector IPs keep connector metering', async () => {
+  const { env, values, get, send } = setup();
+  env.OPENAI_CONNECTOR_RANGES_URL = 'https://openai.com/chatgpt-connectors.json';
+  values.set('connectors:openai', JSON.stringify({ fetchedAt: Date.parse('2026-11-13T18:00:00Z'), prefixes: ['100.31.168.162/32'] }));
+  const forged = `ctc_${'q'.repeat(40)}`;
+
+  const response = await send(post({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }, {
+    Authorization: `Bearer ${forged}`,
+    'CF-Connecting-IP': '100.31.168.162',
+  }));
+  expect(response.status).toBe(401);
+  expect(get.mock.calls.map(([kvKey]) => kvKey)).toContain('connectors:openai');
+  expect(env.RL_KEY.limit).toHaveBeenCalledWith({ key: 'key:ip:100.31.168.162' });
+  expect(env.RL_ANON.limit).not.toHaveBeenCalled();
+});
+
+it('parses CF-Connecting-IP at most once across authorise and recheck on authenticated JSON POSTs', async () => {
+  const { values, send } = setup();
+  const hash = await Effect.runPromise(hashKey(key));
+  values.set(`key:${hash}`, JSON.stringify(record));
+
+  const request = post({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }, { Authorization: `Bearer ${key}` });
+  const headerGet = vi.spyOn(request.headers, 'get');
+  expect((await send(request)).status).toBe(200);
+  const ipReads = headerGet.mock.calls.filter(([name]) => name.toLowerCase() === 'cf-connecting-ip');
+  expect(ipReads).toHaveLength(1);
+});

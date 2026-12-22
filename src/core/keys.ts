@@ -1,6 +1,6 @@
 import { Clock, Effect, Schema } from 'effect';
 import type { Env, Caller } from '../env';
-import { anonymousBucket, inRanges, type Cidr } from './ip';
+import { clientAddress, inPrefixIndex, type CidrPrefixIndex, type ClientAddress } from './ip';
 import { QUOTAS, type LimitProfile } from './limits';
 import { identifyBearer, oauthEnabled, type AuthUnavailable } from './oauth';
 
@@ -49,11 +49,15 @@ export const generateKey = Effect.sync(() => {
 /** `denyListUnchecked`: the deny list could not be read. The request may go on only if it runs no tool, so a
  *  KV outage does not take down initialise and tools/list, nor let a denied caller call tools. */
 export type AuthDecision = { caller: Caller; status: number; error?: string; denyListUnchecked?: true };
+/** Minimum Cloudflare KV edge cache TTL, so repeat deny checks hit the PoP cache without isolate RAM growth. */
+const DENY_CACHE_TTL_SECONDS = 60;
 /** True when any of the buckets is on the KV deny list. Read on every request, so a ban needs no deploy. */
 /** True or false, or 'unknown' when KV could not be read. That is logged for the alert job, and the caller
  *  decides: only requests that run no tool may go on unchecked (see `denyListUnchecked`). */
 const denied = (env: Env, buckets: readonly string[]) => Effect.forEach(
-  [...new Set(buckets)], bucket => storage(() => env.MCP_KEYS.get(`deny:${bucket}`)), { concurrency: 'unbounded' },
+  [...new Set(buckets)],
+  bucket => storage(() => env.MCP_KEYS.get(`deny:${bucket}`, { cacheTtl: DENY_CACHE_TTL_SECONDS })),
+  { concurrency: 'unbounded' },
 ).pipe(
   Effect.map(entries => entries.some(entry => entry !== null)),
   Effect.catchTag('StorageError', () => Effect.sync(() => { console.error('deny_list_unavailable'); return 'unknown' as const; })),
@@ -74,19 +78,31 @@ const rememberLegacyKey = (hash: string, bucket: string | null, now: number) => 
   legacyKeyCache.set(hash, { bucket, until: now + LEGACY_KEY_CACHE_MS });
 };
 
+/** Lazy per-request connector range index loaded only when an address limit profile is needed. */
+export type ConnectorSource = Effect.Effect<CidrPrefixIndex>;
+/** Resolve an address's rate-limit profile lazily, loading connector ranges only for a valid IP. */
+const addressLimitsOf = (client: ClientAddress, connectors: ConnectorSource): Effect.Effect<LimitProfile> =>
+  client.parsed === null
+    ? Effect.succeed('anonymous' as const)
+    : connectors.pipe(Effect.map(index => inPrefixIndex(client.parsed, index) ? 'connector' as const : 'anonymous' as const));
 /** A credential's quota bucket, or why it gets none. The quota belongs to the person, not the key. */
 type Credential =
   | { bucket: string; addressChecked?: true }
   | { status: 401 | 403 | 429; error: 'invalid_key' | 'insufficient_scope' | 'denied' | 'rate_limited' };
 const invalid: Credential = { status: 401, error: 'invalid_key' };
-const credentialBucket = Effect.fnUntraced(function* (env: Env, header: string, address: string, addressLimits: LimitProfile): Effect.fn.Return<Credential, StorageError | AuthUnavailable> {
+const credentialBucket = Effect.fnUntraced(function* (env: Env, header: string, client: ClientAddress, connectors: ConnectorSource): Effect.fn.Return<Credential, StorageError | AuthUnavailable> {
   const match = /^Bearer (ctc_[A-Za-z0-9]{40})$/i.exec(header);
   if (!match && oauthEnabled(env)) {
     // An OAuth access token or a dashboard key, both vouched for by ctc-auth: the bucket is the user. Each
     // introspection cache miss costs ctc-auth a lookup, so misses are metered: per address, at the address's own
     // minute rate, for credentials any string can reach; per user for a JWT, whose signature already held.
     const spend = (limiter: RateLimit, key: string) => storage(() => limiter.limit({ key })).pipe(Effect.map(rate => rate.success));
-    const meters = { address: spend(env[QUOTAS[addressLimits].binding], `introspect:${address}`), user: (sub: string) => spend(env.RL_INTROSPECT, `u:${sub}`) };
+    const meters = {
+      address: addressLimitsOf(client, connectors).pipe(
+        Effect.flatMap(addressLimits => spend(env[QUOTAS[addressLimits].binding], `introspect:${client.bucket}`)),
+      ),
+      user: (sub: string) => spend(env.RL_INTROSPECT, `u:${sub}`),
+    };
     return yield* identifyBearer(env, header, meters).pipe(
       Effect.map((verdict): Credential => verdict.kind === 'user' ? { bucket: `u:${verdict.sub}` }
         : verdict.kind === 'insufficient_scope' ? { status: 403, error: 'insufficient_scope' } : invalid),
@@ -98,9 +114,10 @@ const credentialBucket = Effect.fnUntraced(function* (env: Env, header: string, 
   const now = yield* Clock.currentTimeMillis;
   const cached = legacyKeyCache.get(hash);
   if (cached && cached.until > now) return cached.bucket !== null ? { bucket: cached.bucket } : invalid;
-  const rate = yield* storage(() => env[QUOTAS[addressLimits].binding].limit({ key: `key:${address}` }));
+  const addressLimits = yield* addressLimitsOf(client, connectors);
+  const rate = yield* storage(() => env[QUOTAS[addressLimits].binding].limit({ key: `key:${client.bucket}` }));
   if (!rate.success) return { status: 429, error: 'rate_limited' };
-  const addressDenied = yield* denied(env, [address]);
+  const addressDenied = yield* denied(env, [client.bucket]);
   if (addressDenied === true) return { status: 403, error: 'denied' };
   const record = yield* readKey(env, hash);
   // Re-registering mints another key but no extra allowance. The bucket keeps the `k:` prefix: www accepts
@@ -110,21 +127,19 @@ const credentialBucket = Effect.fnUntraced(function* (env: Env, header: string, 
   if (bucket === null) return invalid;
   return addressDenied === false ? { bucket, addressChecked: true } : { bucket };
 });
-/** The address bucket: an IPv4 address or an IPv6 /64. A published connector address keeps it as its bucket but
- *  gets the connector limits, because many people share it. */
-const addressOf = (request: Request, connectors: readonly Cidr[]) => {
-  const ip = request.headers.get('CF-Connecting-IP');
-  return { address: anonymousBucket(ip), addressLimits: ip !== null && inRanges(ip, connectors) ? 'connector' as const : 'anonymous' as const };
-};
-export const authorise = Effect.fn('authorise')(function* (request: Request, env: Env, connectors: readonly Cidr[]): Effect.fn.Return<AuthDecision, StorageError | AuthUnavailable> {
+export const authorise = Effect.fn('authorise')(function* (
+  request: Request,
+  env: Env,
+  connectors: ConnectorSource,
+  client: ClientAddress = clientAddress(request.headers.get('CF-Connecting-IP')),
+): Effect.fn.Return<AuthDecision, StorageError | AuthUnavailable> {
   const header = request.headers.get('Authorization');
-  const { address, addressLimits } = addressOf(request, connectors);
   const caller: Caller = header !== null
     ? { tier: 'registered', limits: 'registered', bucket: '' }
-    : { tier: 'anonymous', limits: addressLimits, bucket: address };
+    : { tier: 'anonymous', limits: yield* addressLimitsOf(client, connectors), bucket: client.bucket };
   let addressChecked = false;
   if (header !== null) {
-    const credential = yield* credentialBucket(env, header, address, addressLimits);
+    const credential = yield* credentialBucket(env, header, client, connectors);
     if ('status' in credential) return { caller, ...credential };
     caller.bucket = credential.bucket;
     addressChecked = credential.addressChecked === true;
@@ -134,7 +149,7 @@ export const authorise = Effect.fn('authorise')(function* (request: Request, env
   const limiter = env[QUOTAS[caller.limits].binding];
   const rate = yield* storage(() => limiter.limit({ key: caller.bucket }));
   if (!rate.success) return { caller, status: 429, error: 'rate_limited' };
-  const deny = yield* denied(env, addressChecked ? [caller.bucket] : [caller.bucket, address]);
+  const deny = yield* denied(env, addressChecked ? [caller.bucket] : [caller.bucket, client.bucket]);
   if (deny === true) return { caller, status: 403, error: 'denied' };
   return deny === 'unknown' ? { caller, status: 200, denyListUnchecked: true } : { caller, status: 200 };
 });
@@ -142,11 +157,16 @@ export const authorise = Effect.fn('authorise')(function* (request: Request, env
  *  while the body came in is refused before any tool runs. Only the credential: the minute rate and the deny list
  *  were settled on admission, and spending the rate again would charge the caller twice. A JWT's re-check is
  *  normally an introspection cache hit. */
-export const recheck = Effect.fn('recheck')(function* (request: Request, env: Env, connectors: readonly Cidr[], admitted: AuthDecision): Effect.fn.Return<AuthDecision, StorageError | AuthUnavailable> {
+export const recheck = Effect.fn('recheck')(function* (
+  request: Request,
+  env: Env,
+  connectors: ConnectorSource,
+  admitted: AuthDecision,
+  client: ClientAddress = clientAddress(request.headers.get('CF-Connecting-IP')),
+): Effect.fn.Return<AuthDecision, StorageError | AuthUnavailable> {
   const header = request.headers.get('Authorization');
   if (header === null) return admitted;
-  const { address, addressLimits } = addressOf(request, connectors);
-  const credential = yield* credentialBucket(env, header, address, addressLimits);
+  const credential = yield* credentialBucket(env, header, client, connectors);
   if ('status' in credential) return { caller: admitted.caller, ...credential };
   return credential.bucket === admitted.caller.bucket ? admitted : { caller: admitted.caller, ...invalid };
 });

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import worker from '../src/index';
+import { resetConnectorCache } from '../src/core/connectors';
 import { resetLegacyKeyCache } from '../src/core/keys';
 import { resetOAuthCaches } from '../src/core/oauth';
 import { CLIENT, dashboardKey, ISSUER, RESOURCE, routeFetch, testAuthServer, USERINFO, type Introspected, type TestAuthServer } from './auth-server';
@@ -545,6 +546,35 @@ describe('opaque access tokens', () => {
     const { env } = setup(); server.records.set(opaque, active());
     for (let i = 0; i < 3; i += 1) expect((await call(env, '/auth/mcp', { token: opaque })).status).toBe(200);
     expect(vi.mocked(env.RL_ANON.limit).mock.calls.filter(([{ key }]) => key.startsWith('introspect:'))).toHaveLength(1);
+  });
+  it('loads connectors lazily only on opaque introspection cache misses and never for JWTs', async () => {
+    resetConnectorCache();
+    const { env, values, get } = setup();
+    env.OPENAI_CONNECTOR_RANGES_URL = 'https://openai.com/chatgpt-connectors.json';
+    values.set('connectors:openai', JSON.stringify({ fetchedAt: Date.now(), prefixes: ['100.31.168.162/32'] }));
+    server.records.set(opaque, active());
+
+    // A cold-start JWT never loads connectors:openai from KV.
+    expect((await call(env, '/auth/mcp', { token: await server.mint() })).status).toBe(200);
+    expect(get.mock.calls.map(([kvKey]) => kvKey)).not.toContain('connectors:openai');
+
+    // An uncached opaque token from a connector IP loads connectors lazily and meters against RL_KEY.
+    get.mockClear();
+    const headers = headersFor(opaque);
+    headers.set('CF-Connecting-IP', '100.31.168.162');
+    const miss = await worker.fetch(new Request(`${origin}/auth/mcp`, { method: 'POST', headers, body: initialise }), env, createExecutionContext());
+    expect(miss.status).toBe(200);
+    expect(get.mock.calls.map(([kvKey]) => kvKey)).toContain('connectors:openai');
+    expect(env.RL_KEY.limit).toHaveBeenCalledWith({ key: 'introspect:ip:100.31.168.162' });
+
+    // A cached opaque token on a cold connector cache never reads connectors:openai.
+    resetConnectorCache();
+    get.mockClear();
+    const hitHeaders = headersFor(opaque);
+    hitHeaders.set('CF-Connecting-IP', '100.31.168.162');
+    const hit = await worker.fetch(new Request(`${origin}/auth/mcp`, { method: 'POST', headers: hitHeaders, body: initialise }), env, createExecutionContext());
+    expect(hit.status).toBe(200);
+    expect(get.mock.calls.map(([kvKey]) => kvKey)).not.toContain('connectors:openai');
   });
   it('fails closed with 503 when ctc-auth cannot be asked', async () => {
     const { env } = setup(); server.records.set(opaque, active()); server.outage = { kind: 'unreachable' };

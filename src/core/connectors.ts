@@ -1,7 +1,7 @@
 import { Clock, Effect, Option, Predicate, Schema } from 'effect';
 import type { Env } from '../env';
 import { readUpTo } from './body';
-import { parseCidr, type Cidr } from './ip';
+import { buildCidrPrefixIndex, parseCidr, type CidrPrefixIndex } from './ip';
 import { readJson, storage } from './keys';
 
 /**
@@ -13,7 +13,8 @@ import { readJson, storage } from './keys';
  * Checked 13 November 2026.
  */
 export const ANTHROPIC_CONNECTOR_RANGES = ['160.79.104.0/21', '153.61.208.0/20'] as const;
-const STATIC = ANTHROPIC_CONNECTOR_RANGES.map(parseCidr).filter(Predicate.isNotNull);
+const STATIC_CIDRS = ANTHROPIC_CONNECTOR_RANGES.map(parseCidr).filter(Predicate.isNotNull);
+const STATIC = buildCidrPrefixIndex(STATIC_CIDRS);
 
 // OpenAI publishes its ranges as a JSON manifest and says they change, so it is read at runtime
 // (OPENAI_CONNECTOR_RANGES_URL) and held for a day. The last good list is kept in KV, so a new isolate starts
@@ -40,10 +41,11 @@ const usable = (prefix: string) => {
   const range = parseCidr(prefix);
   return range !== null && range.bits >= NARROWEST[range.version] ? range : null;
 };
-/** The static ranges plus OpenAI's, merged once per load rather than on every request. */
-const merged = (prefixes: readonly string[]) => [...STATIC, ...prefixes.map(usable).filter(Predicate.isNotNull)];
+/** The static ranges plus OpenAI's, indexed once per load rather than scanned on every request. */
+const merged = (prefixes: readonly string[]): CidrPrefixIndex =>
+  buildCidrPrefixIndex([...STATIC_CIDRS, ...prefixes.map(usable).filter(Predicate.isNotNull)]);
 
-interface Loaded { ranges: readonly Cidr[]; until: number; fetchedAt: number }
+interface Loaded { ranges: CidrPrefixIndex; until: number; fetchedAt: number }
 let openai: Loaded | undefined;
 let refreshing = false;
 /** Tests start each case with an empty isolate. */
