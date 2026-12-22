@@ -2,7 +2,7 @@ import { Clock, Effect, Schema } from 'effect';
 import type { Env, Caller } from '../env';
 import { anonymousBucket, inRanges, type Cidr } from './ip';
 import { QUOTAS, type LimitProfile } from './limits';
-import { identifyBearer, oauthEnabled, type AuthUnavailable } from './oauth';
+import { AddressDenied, identifyBearer, oauthEnabled, type AuthUnavailable } from './oauth';
 import { sha256Hex } from './shared';
 
 export const KeyRecord = Schema.Struct({
@@ -58,6 +58,13 @@ const denied = (env: Env, buckets: readonly string[]) => Effect.forEach(
   Effect.map(entries => entries.some(entry => entry !== null)),
   Effect.catchTag('StorageError', () => Effect.sync(() => { console.error('deny_list_unavailable'); return 'unknown' as const; })),
 );
+export type IpDenyStatus = 'denied' | 'allowed' | 'unavailable';
+/** Check `deny:ip:<address>` in KV before expensive auth or registration work. */
+export const checkIpDenied = Effect.fn('checkIpDenied')(function* (env: Env, address: string): Effect.fn.Return<IpDenyStatus> {
+  const bucket = address.startsWith('ip:') ? address : `ip:${address}`;
+  const status = yield* denied(env, [bucket]);
+  return status === true ? 'denied' : status === false ? 'allowed' : 'unavailable';
+});
 /** Under 60 seconds, matching OAuth introspection caching so a revoked key is refused within a minute. */
 const LEGACY_KEY_CACHE_MS = 59_000;
 const MAX_CACHED_KEYS = 5_000;
@@ -79,17 +86,36 @@ type Credential =
   | { bucket: string; addressChecked?: true }
   | { status: 401 | 403 | 429; error: 'invalid_key' | 'insufficient_scope' | 'denied' | 'rate_limited' };
 const invalid: Credential = { status: 401, error: 'invalid_key' };
-const credentialBucket = Effect.fnUntraced(function* (env: Env, header: string, address: string, addressLimits: LimitProfile): Effect.fn.Return<Credential, StorageError | AuthUnavailable> {
+const credentialBucket = Effect.fnUntraced(function* (env: Env, header: string, address: string, addressLimits: LimitProfile, checkDeny = true): Effect.fn.Return<Credential, StorageError | AuthUnavailable> {
   const match = /^Bearer (ctc_[A-Za-z0-9]{40})$/i.exec(header);
   if (!match && oauthEnabled(env)) {
     // An OAuth access token or a dashboard key, both vouched for by ctc-auth: the bucket is the user. Each
     // introspection cache miss costs ctc-auth a lookup, so misses are metered: per address, at the address's own
     // minute rate, for credentials any string can reach; per user for a JWT, whose signature already held.
-    const spend = (limiter: RateLimit, key: string) => storage(() => limiter.limit({ key })).pipe(Effect.map(rate => rate.success));
-    const meters = { address: spend(env[QUOTAS[addressLimits].binding], `introspect:${address}`), user: (sub: string) => spend(env.RL_INTROSPECT, `u:${sub}`) };
+    // The IP deny list runs only after the rate limiter admits a cache miss or a due JWKS fetch, so a flood is
+    // cut off before any KV read while banned addresses still cannot drive traffic to ctc-auth. If KV cannot be
+    // read, addressChecked stays false so authorise marks denyListUnchecked (keeping initialise/tools/list up
+    // and refusing tool calls with 503).
+    let addressChecked = false;
+    const ensureAddressAllowed = Effect.gen(function* () {
+      if (!checkDeny || addressChecked) return;
+      const ipStatus = yield* checkIpDenied(env, address);
+      if (ipStatus === 'denied') return yield* new AddressDenied({});
+      if (ipStatus === 'allowed') addressChecked = true;
+    });
+    const spend = (limiter: RateLimit, key: string) => storage(() => limiter.limit({ key })).pipe(
+      Effect.flatMap(rate => rate.success ? ensureAddressAllowed.pipe(Effect.as(true)) : Effect.succeed(false)),
+    );
+    const meters = {
+      address: spend(env[QUOTAS[addressLimits].binding], `introspect:${address}`),
+      user: (sub: string) => spend(env.RL_INTROSPECT, `u:${sub}`),
+      jwks: spend(env[QUOTAS[addressLimits].binding], `jwks:${address}`),
+    };
     return yield* identifyBearer(env, header, meters).pipe(
-      Effect.map((verdict): Credential => verdict.kind === 'user' ? { bucket: `u:${verdict.sub}` }
+      Effect.map((verdict): Credential => verdict.kind === 'user'
+        ? (addressChecked ? { bucket: `u:${verdict.sub}`, addressChecked: true } : { bucket: `u:${verdict.sub}` })
         : verdict.kind === 'insufficient_scope' ? { status: 403, error: 'insufficient_scope' } : invalid),
+      Effect.catchTag('AddressDenied', () => Effect.succeed<Credential>({ status: 403, error: 'denied' })),
       Effect.catchTag('IntrospectionThrottled', () => Effect.succeed<Credential>({ status: 429, error: 'rate_limited' })),
     );
   }
@@ -100,15 +126,15 @@ const credentialBucket = Effect.fnUntraced(function* (env: Env, header: string, 
   if (cached && cached.until > now) return cached.bucket !== null ? { bucket: cached.bucket } : invalid;
   const rate = yield* storage(() => env[QUOTAS[addressLimits].binding].limit({ key: `key:${address}` }));
   if (!rate.success) return { status: 429, error: 'rate_limited' };
-  const addressDenied = yield* denied(env, [address]);
-  if (addressDenied === true) return { status: 403, error: 'denied' };
+  const addressDenied = checkDeny ? yield* checkIpDenied(env, address) : 'unavailable';
+  if (addressDenied === 'denied') return { status: 403, error: 'denied' };
   const record = yield* readKey(env, hash);
   // Re-registering mints another key but no extra allowance. The bucket keeps the `k:` prefix: www accepts
   // `k:` and `ip:` forwarded caller keys (`u:` once W1 ships).
   const bucket = record && record.status === 'active' ? `k:${yield* hashKey(record.email.trim().toLowerCase())}` : null;
   rememberLegacyKey(hash, bucket, now);
   if (bucket === null) return invalid;
-  return addressDenied === false ? { bucket, addressChecked: true } : { bucket };
+  return addressDenied === 'allowed' ? { bucket, addressChecked: true } : { bucket };
 });
 /** The address bucket: an IPv4 address or an IPv6 /64. A published connector address keeps it as its bucket but
  *  gets the connector limits, because many people share it. */
@@ -146,7 +172,7 @@ export const recheck = Effect.fn('recheck')(function* (request: Request, env: En
   const header = request.headers.get('Authorization');
   if (header === null) return admitted;
   const { address, addressLimits } = addressOf(request, connectors);
-  const credential = yield* credentialBucket(env, header, address, addressLimits);
+  const credential = yield* credentialBucket(env, header, address, addressLimits, false);
   if ('status' in credential) return { caller: admitted.caller, ...credential };
   return credential.bucket === admitted.caller.bucket ? admitted : { caller: admitted.caller, ...invalid };
 });
