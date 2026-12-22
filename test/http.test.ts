@@ -135,7 +135,7 @@ it('blocks cached and previously orphaned active keys immediately when deny:k:<s
   expect(await blockedOrphaned.json()).toMatchObject({ error: 'denied' });
 });
 
-const runRevokeScript = (email: string, values: Map<string, string>) => {
+const runRevokeScript = (email: string, values: Map<string, string>, options?: { disableWordSplit?: boolean; checkOuterShellSurvives?: boolean }) => {
   const script = execFileSync(process.execPath, ['scripts/revoke-key.mjs', email], { encoding: 'utf8' });
   const dir = mkdtempSync(join(tmpdir(), 'ctc-revoke-'));
   try {
@@ -158,16 +158,24 @@ if (args[0] === 'wrangler' && args[1] === 'kv' && args[2] === 'key' && args[3] =
 }
 `);
     chmodSync(fakeNpx, 0o755);
+    const command = [
+      options?.disableWordSplit ? "IFS=''" : '',
+      script,
+      options?.checkOuterShellSurvives ? 'rc=$?; printf "OUTER_SHELL_ALIVE:%s\\n" "$rc"; exit "$rc"' : '',
+    ].filter(Boolean).join('\n');
     let exitCode = 0;
+    let stdout = '';
     try {
-      execFileSync('/bin/sh', ['-c', script], { env: { ...process.env, PATH: `${dir}:${process.env.PATH ?? ''}` }, stdio: 'pipe' });
+      stdout = execFileSync('/bin/sh', ['-c', command], { env: { ...process.env, PATH: `${dir}:${process.env.PATH ?? ''}` }, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] });
     } catch (error) {
-      exitCode = (error as { status?: number }).status ?? 1;
+      const execError = error as { status?: number; stdout?: string };
+      exitCode = execError.status ?? 1;
+      stdout = execError.stdout ?? '';
     }
     const updated = JSON.parse(readFileSync(storePath, 'utf8')) as Record<string, string>;
     values.clear();
     for (const [k, v] of Object.entries(updated)) values.set(k, v);
-    return { script, exitCode };
+    return { script, exitCode, stdout };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -193,10 +201,14 @@ it.each([
     values.set(`key:${hashTwo}`, JSON.stringify(record));
     values.set(`email:${record.email}`, JSON.stringify([hashOne, hashTwo]));
   }
-  const { script, exitCode } = runRevokeScript(record.email, values);
+  const { script, exitCode } = runRevokeScript(record.email, values, { disableWordSplit: true });
   expect(exitCode).toBe(0);
+  expect(script).toContain("sh <<'EOF'");
+  expect(script).toContain('while IFS= read -r ctc_key_hash');
+  expect(script.toLowerCase()).not.toContain('immediately');
   expect(script).toContain(`deny:k:${emailHash}`);
   expect(script).toContain(`wrangler kv key delete 'deny:k:${emailHash}' --binding MCP_KEYS --remote`);
+  expect(script).toMatch(/before.*may not be on.*will work again/i);
   expect(JSON.parse(values.get(`key:${hashOne}`)!)).toEqual({ ...record, status: 'revoked' });
   if (mode === 'array') expect(JSON.parse(values.get(`key:${hashTwo}`)!)).toEqual({ ...record, status: 'revoked' });
   expect(values.get(`deny:k:${emailHash}`)).toBeDefined();
@@ -221,8 +233,9 @@ it('sets deny:k:<sha256(email)> first and revokes remaining readable keys even w
   values.set(`key:${corruptHash}`, '{not-json');
   values.set(`key:${validHash}`, JSON.stringify(record));
   values.set(`key:${orphanedHash}`, JSON.stringify(record));
-  const { exitCode } = runRevokeScript(record.email, values);
+  const { exitCode, stdout } = runRevokeScript(record.email, values, { disableWordSplit: true, checkOuterShellSurvives: true });
   expect(exitCode).not.toBe(0);
+  expect(stdout).toContain('OUTER_SHELL_ALIVE:1');
   expect(values.get(`deny:k:${emailHash}`)).toBe('revoked');
   expect(JSON.parse(values.get(`key:${validHash}`)!)).toEqual({ ...record, status: 'revoked' });
   expect((await worker.fetch(request('/mcp', { headers: { Authorization: `Bearer ${validKey}` } }), env, createExecutionContext())).status).toBe(401);
@@ -235,8 +248,9 @@ it('sets deny:k:<sha256(email)> even when email:<email> is missing', async () =>
   const orphanedHash = await Effect.runPromise(hashKey(orphanedKey));
   const emailHash = await Effect.runPromise(hashKey(record.email));
   values.set(`key:${orphanedHash}`, JSON.stringify(record));
-  const { exitCode } = runRevokeScript(record.email, values);
+  const { exitCode, stdout } = runRevokeScript(record.email, values, { checkOuterShellSurvives: true });
   expect(exitCode).not.toBe(0);
+  expect(stdout).toContain('OUTER_SHELL_ALIVE:1');
   expect(values.get(`deny:k:${emailHash}`)).toBe('revoked');
   expect((await worker.fetch(request('/mcp', { headers: { Authorization: `Bearer ${orphanedKey}` } }), env, createExecutionContext())).status).toBe(403);
 });

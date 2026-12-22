@@ -85,19 +85,16 @@ export const register = Effect.fn('register')(function* (request: Request, env: 
   // who owns the address, so revoking here would let anyone lock a user out. Revocation is operator-only,
   // and email:<email> keeps every issued hash so revocation can disable them all.
   const emailKey = `email:${details.email}`;
-  yield* readEmailHashes(env, emailKey);
+  const existingHashes = yield* readEmailHashes(env, emailKey);
   const key = yield* generateKey;
   const hash = yield* hashKey(key);
   const createdAt = DateTime.formatIso(clock);
   const record: KeyRecord = { name: details.name, email: details.email, org: details.org, use: details.use,
     createdAt, tier: 'registered', status: 'active' };
+  const hashes = existingHashes.includes(hash) ? existingHashes : [...existingHashes, hash];
   yield* writeKey(env, hash, record);
+  yield* storage(() => env.MCP_KEYS.put(emailKey, JSON.stringify(hashes)));
   yield* sendKey(env, details.email, key).pipe(
-    Effect.andThen(readEmailHashes(env, emailKey)),
-    Effect.andThen(existing => {
-      const hashes = existing.includes(hash) ? existing : [...existing, hash];
-      return storage(() => env.MCP_KEYS.put(emailKey, JSON.stringify(hashes)));
-    }),
     Effect.catch(error => writeKey(env, hash, { ...record, status: 'revoked' }).pipe(
       Effect.andThen(Effect.fail(error)),
     )),
