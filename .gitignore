@@ -8,3 +8,5 @@ dist/
 .abide/
 .aidlc-tier
 HANDOVER.md
+.backups/
+.DS_Store

@@ -20,6 +20,12 @@ const State = Schema.Struct({
 type State = typeof State.Type;
 interface Decision { state: State; verdict: Verdict }
 type Storage = Pick<DurableObjectStorage, 'kv' | 'deleteAll' | 'getAlarm' | 'setAlarm'>;
+interface AlarmCache {
+  /** Cached alarm timestamp in ms; `undefined` before first load, `null` when no alarm is scheduled. */
+  at: number | null | undefined;
+  /** Shared in-flight `getAlarm()` read so concurrent cold calls hit storage at most once. */
+  loading: Promise<number | null> | null;
+}
 
 const decodeState = Schema.decodeUnknownOption(State);
 const dayOf = (now: number) => Math.floor(now / DAY_MS);
@@ -36,14 +42,40 @@ const current = (storage: Storage, now: number): State => {
  *  its last reservation. */
 const expiry = (state: State) => Math.max((state.day + 1) * DAY_MS, state.blockedUntil,
   ...state.misses.map(at => at + WINDOW_MS), ...state.pending.map(at => at + PENDING_MS));
-/** Every identity gets a Durable Object, and one-off addresses are most of them, so each one clears itself. */
-const scheduleCleanup = Effect.fn('scheduleCleanup')(function* (storage: Storage, state: State) {
-  const at = expiry(state);
-  const alarm = yield* Effect.promise(() => storage.getAlarm());
-  if (alarm !== at) yield* Effect.promise(() => storage.setAlarm(at));
+/** Coarse cleanup target for request paths: UTC midnight or an active block. Rolling miss and reservation
+ *  windows near midnight are left for `cleanup` to follow up on, avoiding alarm churn on every request. */
+const cleanupTarget = (state: State) => Math.max((state.day + 1) * DAY_MS, state.blockedUntil);
+const loadAlarm = Effect.fn('loadAlarm')(function* (storage: Storage, cache: AlarmCache) {
+  if (cache.at !== undefined) return;
+  const pending = cache.loading ?? (cache.loading = storage.getAlarm());
+  yield* Effect.promise(() => pending).pipe(
+    Effect.tap(existing => Effect.sync(() => {
+      if (cache.loading === pending) cache.loading = null;
+      if (cache.at === undefined) cache.at = existing;
+    })),
+    Effect.tapCause(() => Effect.sync(() => {
+      if (cache.loading === pending) cache.loading = null;
+    })),
+  );
+});
+const writeAlarm = Effect.fn('writeAlarm')(function* (storage: Storage, cache: AlarmCache, at: number) {
+  cache.at = at;
+  yield* Effect.promise(() => storage.setAlarm(at)).pipe(
+    Effect.tapCause(() => Effect.sync(() => {
+      if (cache.at === at) cache.at = undefined;
+    })),
+  );
+});
+/** Every identity gets a Durable Object, and one-off addresses are most of them, so each one clears itself.
+ *  Cache the scheduled alarm timestamp in memory and advance it monotonically to avoid per-request alarm I/O. */
+const scheduleCleanup = Effect.fn('scheduleCleanup')(function* (storage: Storage, cache: AlarmCache, state: State) {
+  const at = cleanupTarget(state);
+  if (cache.at === undefined) yield* loadAlarm(storage, cache);
+  if (cache.at !== null && cache.at !== undefined && cache.at >= at) return;
+  yield* writeAlarm(storage, cache, at);
 });
 
-const consume = Effect.fn('QuotaCounter.consume')(function* (storage: Storage, usage: Usage, quota: Quota) {
+const consume = Effect.fn('QuotaCounter.consume')(function* (storage: Storage, cache: AlarmCache, usage: Usage, quota: Quota) {
   const now = yield* Clock.currentTimeMillis;
   // Read, decide and write with no await in between: the synchronous kv API means no other request to
   // this object can run between the check and the increment, so concurrent calls cannot overspend.
@@ -78,13 +110,13 @@ const consume = Effect.fn('QuotaCounter.consume')(function* (storage: Storage, u
     storage.kv.put('state', next);
     return { state: next, verdict: reserving ? { ok: true, reservedAt: now } : { ok: true } };
   });
-  if (verdict.ok) yield* scheduleCleanup(storage, state);
+  if (verdict.ok) yield* scheduleCleanup(storage, cache, state);
   return verdict;
 });
 
 /** Release a lookup's own reservation (one made at `reservedAt`; a lapsed one is already gone, and another
  *  request's is never touched). A miss becomes a counted not-found lookup, and the limit's worth blocks. */
-const settleLookup = Effect.fn('QuotaCounter.settleLookup')(function* (storage: Storage, missed: boolean, quota: Quota, reservedAt: number | undefined, refund: Refund | undefined) {
+const settleLookup = Effect.fn('QuotaCounter.settleLookup')(function* (storage: Storage, cache: AlarmCache, missed: boolean, quota: Quota, reservedAt: number | undefined, refund: Refund | undefined) {
   const limit = quota.notFoundPerHour;
   if (limit === null && !refund) return;
   const now = yield* Clock.currentTimeMillis;
@@ -102,7 +134,7 @@ const settleLookup = Effect.fn('QuotaCounter.settleLookup')(function* (storage: 
     storage.kv.put('state', next);
     return next;
   });
-  yield* scheduleCleanup(storage, state);
+  yield* scheduleCleanup(storage, cache, state);
 });
 
 /** Give back what a request spent when the transport refused it before running any tool. */
@@ -119,25 +151,36 @@ const refund = Effect.fn('QuotaCounter.refund')(function* (storage: Storage, usa
   });
 });
 
-const cleanup = Effect.fn('QuotaCounter.alarm')(function* (storage: Storage) {
+const cleanup = Effect.fn('QuotaCounter.alarm')(function* (storage: Storage, cache: AlarmCache) {
   const now = yield* Clock.currentTimeMillis;
   const stored = Option.getOrUndefined(decodeState(storage.kv.get('state')));
-  if (stored && expiry(stored) > now) return yield* scheduleCleanup(storage, stored);
-  yield* Effect.promise(() => storage.deleteAll());
+  // The alarm that invoked this handler has fired, so clear the cached timestamp before rescheduling or deleting.
+  cache.at = null;
+  cache.loading = null;
+  if (stored) {
+    const at = expiry(stored);
+    if (at > now) return yield* writeAlarm(storage, cache, at);
+  }
+  yield* Effect.promise(() => storage.deleteAll()).pipe(
+    Effect.tapCause(() => Effect.sync(() => {
+      if (cache.at === null) cache.at = undefined;
+    })),
+  );
 });
 
 /** Daily quota and not-found counter for one caller bucket (`ip:`, `k:` and later `u:`), addressed by name. */
 export class QuotaCounter extends DurableObject<Env> {
+  private readonly alarmCache: AlarmCache = { at: undefined, loading: null };
   consume(usage: Usage, quota: Quota): Promise<Verdict> {
-    return Effect.runPromise(consume(this.ctx.storage, usage, quota));
+    return Effect.runPromise(consume(this.ctx.storage, this.alarmCache, usage, quota));
   }
   settleLookup(missed: boolean, quota: Quota, reservedAt?: number, refund?: Refund): Promise<void> {
-    return Effect.runPromise(settleLookup(this.ctx.storage, missed, quota, reservedAt, refund));
+    return Effect.runPromise(settleLookup(this.ctx.storage, this.alarmCache, missed, quota, reservedAt, refund));
   }
   refund(usage: Usage, reservedAt?: number): Promise<void> {
     return Effect.runPromise(refund(this.ctx.storage, usage, reservedAt));
   }
   override alarm(): Promise<void> {
-    return Effect.runPromise(cleanup(this.ctx.storage));
+    return Effect.runPromise(cleanup(this.ctx.storage, this.alarmCache));
   }
 }

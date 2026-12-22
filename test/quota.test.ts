@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { callsIn, QUOTAS, type Usage } from '../src/core/limits';
+import { QuotaCounter } from '../src/core/quota';
+import type { Env } from '../src/env';
 
 const usageOf = (body: string) => callsIn(body).usage;
-import { quotaNamespace } from './helpers';
+import { fakeStorage, quotaNamespace } from './helpers';
 
 const call: Usage = { toolCalls: 1, providerProfiles: 0, contentReads: 0, lookups: 0 };
 const profile: Usage = { toolCalls: 1, providerProfiles: 1, contentReads: 0, lookups: 1 };
@@ -237,4 +239,128 @@ it('lifts an earlier not-found block once the address is classed as a connector'
   expect(await quota.consume(call, QUOTAS.anonymous)).toMatchObject({ ok: false, quota: 'not_found_block' });
   // The OpenAI manifest loads and the same address is now a connector, which has no not-found block.
   expect(await quota.consume(call, QUOTAS.connector)).toEqual({ ok: true });
+});
+
+it('caches the scheduled alarm after the first cold read so steady-state calls avoid alarm storage I/O', async () => {
+  const { counter: quota, objects } = counter();
+  const { storage } = [...objects.values()][0]!;
+  const first = await quota.consume(profile, QUOTAS.anonymous);
+  expect(storage.getAlarm).toHaveBeenCalledTimes(1);
+  expect(storage.setAlarm).toHaveBeenCalledTimes(1);
+  expect(storage.alarmAt).toBe(Date.parse('2026-11-14T00:00:00Z'));
+
+  storage.getAlarm.mockClear();
+  storage.setAlarm.mockClear();
+
+  await quota.settleLookup(false, QUOTAS.anonymous, first.ok ? first.reservedAt : undefined);
+  await repeat(5, async () => {
+    const verdict = await quota.consume(profile, QUOTAS.anonymous);
+    await quota.settleLookup(true, QUOTAS.anonymous, verdict.ok ? verdict.reservedAt : undefined);
+  });
+  await quota.consume(call, QUOTAS.anonymous);
+
+  expect(storage.getAlarm).not.toHaveBeenCalled();
+  expect(storage.setAlarm).not.toHaveBeenCalled();
+});
+
+it('reads storage.getAlarm() once on a cold instance with an existing alarm and skips redundant writes', async () => {
+  const storage = fakeStorage();
+  await storage.setAlarm(Date.parse('2026-11-14T00:00:00Z'));
+  storage.setAlarm.mockClear();
+  const quota = new QuotaCounter({ storage } as unknown as DurableObjectState, {} as Env);
+
+  await quota.consume(call, QUOTAS.anonymous);
+  await quota.consume(profile, QUOTAS.anonymous);
+  await quota.settleLookup(false, QUOTAS.anonymous);
+
+  expect(storage.getAlarm).toHaveBeenCalledTimes(1);
+  expect(storage.setAlarm).not.toHaveBeenCalled();
+});
+
+it('deduplicates cold alarm reads and writes across concurrent requests', async () => {
+  const { counter: quota, objects } = counter();
+  const { storage } = [...objects.values()][0]!;
+
+  await Promise.all([
+    quota.consume(call, QUOTAS.anonymous),
+    quota.consume(call, QUOTAS.anonymous),
+    quota.consume(call, QUOTAS.anonymous),
+  ]);
+
+  expect(storage.getAlarm).toHaveBeenCalledTimes(1);
+  expect(storage.setAlarm).toHaveBeenCalledTimes(1);
+  expect(storage.alarmAt).toBe(Date.parse('2026-11-14T00:00:00Z'));
+});
+
+it('avoids alarm churn near UTC midnight for rolling reservations and misses, letting cleanup follow up once', async () => {
+  const { counter: quota, objects } = counter();
+  const { storage } = [...objects.values()][0]!;
+  await quota.consume(call, QUOTAS.anonymous);
+  expect(storage.alarmAt).toBe(Date.parse('2026-11-14T00:00:00Z'));
+  storage.getAlarm.mockClear();
+  storage.setAlarm.mockClear();
+
+  // Rolling misses within an hour of UTC midnight must not rewrite the midnight alarm.
+  vi.setSystemTime(new Date('2026-11-13T23:30:00Z'));
+  await quota.settleLookup(true, QUOTAS.anonymous);
+  vi.setSystemTime(new Date('2026-11-13T23:45:00Z'));
+  await quota.settleLookup(true, QUOTAS.anonymous);
+  // Rolling reservations within 60 seconds of UTC midnight must not rewrite the midnight alarm either.
+  vi.setSystemTime(new Date('2026-11-13T23:59:30Z'));
+  await quota.consume(profile, QUOTAS.anonymous);
+  vi.setSystemTime(new Date('2026-11-13T23:59:45Z'));
+  await quota.consume(content, QUOTAS.anonymous);
+
+  expect(storage.getAlarm).not.toHaveBeenCalled();
+  expect(storage.setAlarm).not.toHaveBeenCalled();
+  expect(storage.alarmAt).toBe(Date.parse('2026-11-14T00:00:00Z'));
+
+  // At UTC midnight, cleanup sees the 23:45 miss expires at 00:45 and schedules one follow-up alarm.
+  vi.setSystemTime(new Date('2026-11-14T00:00:00Z'));
+  await quota.alarm();
+  expect(storage.data.get('state')).toBeDefined();
+  expect(storage.setAlarm).toHaveBeenCalledTimes(1);
+  expect(storage.alarmAt).toBe(Date.parse('2026-11-14T00:45:00Z'));
+  expect(storage.getAlarm).not.toHaveBeenCalled();
+
+  // Once the follow-up window passes, cleanup deletes all storage and clears the cache.
+  vi.setSystemTime(new Date('2026-11-14T00:45:00Z'));
+  await quota.alarm();
+  expect(storage.data.size).toBe(0);
+
+  // A later call on the same instance schedules a fresh alarm without re-reading getAlarm().
+  storage.setAlarm.mockClear();
+  vi.setSystemTime(new Date('2026-11-14T01:00:00Z'));
+  await quota.consume(call, QUOTAS.anonymous);
+  expect(storage.getAlarm).not.toHaveBeenCalled();
+  expect(storage.setAlarm).toHaveBeenCalledTimes(1);
+  expect(storage.alarmAt).toBe(Date.parse('2026-11-15T00:00:00Z'));
+});
+
+it('advances the cached alarm monotonically across UTC day rollover without re-reading storage', async () => {
+  const { counter: quota, objects } = counter();
+  const { storage } = [...objects.values()][0]!;
+  await quota.consume(call, QUOTAS.anonymous);
+  storage.getAlarm.mockClear();
+  storage.setAlarm.mockClear();
+
+  vi.setSystemTime(new Date('2026-11-14T00:00:01Z'));
+  await quota.consume(call, QUOTAS.anonymous);
+  await quota.consume(call, QUOTAS.anonymous);
+
+  expect(storage.getAlarm).not.toHaveBeenCalled();
+  expect(storage.setAlarm).toHaveBeenCalledTimes(1);
+  expect(storage.alarmAt).toBe(Date.parse('2026-11-15T00:00:00Z'));
+});
+
+it('invalidates the alarm cache when setAlarm fails so the next request recovers', async () => {
+  const { counter: quota, objects } = counter();
+  const { storage } = [...objects.values()][0]!;
+  storage.setAlarm.mockRejectedValueOnce(new Error('transient storage failure'));
+
+  await expect(quota.consume(call, QUOTAS.anonymous)).rejects.toThrow('transient storage failure');
+  expect(storage.alarmAt).toBeNull();
+
+  await quota.consume(call, QUOTAS.anonymous);
+  expect(storage.alarmAt).toBe(Date.parse('2026-11-14T00:00:00Z'));
 });
