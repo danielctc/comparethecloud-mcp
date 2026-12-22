@@ -3,7 +3,7 @@ import { SITE_URL, TIERS, type Env } from '../env';
 import { escapeHtml } from '../html';
 import { readUpTo } from './body';
 import { anonymousBucket } from './ip';
-import { generateKey, hashKey, readJson, storage, writeKey, type KeyRecord } from './keys';
+import { checkIpDenied, generateKey, hashKey, readJson, storage, writeKey, type KeyRecord } from './keys';
 
 const length = (min: number, max: number) => Schema.String.check(Schema.isMinLength(min), Schema.isMaxLength(max));
 const Registration = Schema.Struct({
@@ -62,7 +62,15 @@ export const register = Effect.fn('register')(function* (request: Request, env: 
     status: 400, message: 'Enter a name (2–80 characters), a valid work email and your intended use (10–500 characters), and agree to the terms and privacy policy.',
   })));
   // Per IPv4 address or IPv6 /64, like the MCP buckets: `reg:192.0.2.1` keeps its old shape.
-  const counterKey = `reg:${anonymousBucket(request.headers.get('CF-Connecting-IP')).slice('ip:'.length)}`;
+  const address = anonymousBucket(request.headers.get('CF-Connecting-IP'));
+  const ipStatus = yield* checkIpDenied(env, address);
+  if (ipStatus === 'denied') {
+    return yield* new RegistrationError({ status: 403, message: 'Access from this network is not permitted.' });
+  }
+  if (ipStatus === 'unavailable') {
+    return yield* new RegistrationError({ status: 503, message: 'Registration is temporarily unavailable, try again later.' });
+  }
+  const counterKey = `reg:${address.slice('ip:'.length)}`;
   const clock = yield* DateTime.now;
   const now = DateTime.toEpochMillis(clock);
   const stored = yield* readJson(env, counterKey, Counter);
