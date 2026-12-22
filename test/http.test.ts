@@ -108,3 +108,67 @@ it('serves only the exact OpenAI challenge token when configured', async () => {
   expect(response.headers.get('Content-Type')).toMatch(/^text\/plain/);
   expect(await response.text()).toBe(env.OPENAI_APPS_CHALLENGE);
 });
+
+it.each(['/', '/register'])('returns hardened browser security headers and a hashed style CSP on %s', async path => {
+  const { env } = mockEnv();
+  const response = await worker.fetch(request(path), env, createExecutionContext());
+  const body = await response.text();
+  expect(response.status).toBe(200);
+  expect(response.headers.get('Strict-Transport-Security')).toBe('max-age=31536000; includeSubDomains');
+  expect(response.headers.get('X-Content-Type-Options')).toBe('nosniff');
+  expect(response.headers.get('X-Frame-Options')).toBe('DENY');
+  expect(response.headers.get('Referrer-Policy')).toBe('strict-origin-when-cross-origin');
+  expect(response.headers.get('Cross-Origin-Opener-Policy')).toBe('same-origin');
+  expect(response.headers.get('Permissions-Policy')).toBeTruthy();
+
+  const csp = response.headers.get('Content-Security-Policy') ?? '';
+  expect(csp).not.toContain("'unsafe-inline'");
+  const styleMatch = body.match(/<style>([\s\S]*?)<\/style>/);
+  expect(styleMatch).not.toBeNull();
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(styleMatch![1]));
+  const expectedHash = `'sha256-${Buffer.from(digest).toString('base64')}'`;
+  expect(csp).toContain(`style-src ${expectedHash}`);
+});
+
+it('applies baseline security headers across API, discovery, MCP, error and static responses', async () => {
+  const { env } = mockEnv();
+  env.OAUTH_ENABLED = 'true';
+  env.OPENAI_APPS_CHALLENGE = 'challenge-token';
+
+  const assertBaseline = (response: Response, label: string) => {
+    expect(response.headers.get('Strict-Transport-Security'), label).toBe('max-age=31536000; includeSubDomains');
+    expect(response.headers.get('X-Content-Type-Options'), label).toBe('nosniff');
+    expect(response.headers.get('Referrer-Policy'), label).toBe('strict-origin-when-cross-origin');
+    expect(response.headers.get('Permissions-Policy'), label).toBeTruthy();
+  };
+
+  const health = await worker.fetch(request('/health'), env, createExecutionContext());
+  assertBaseline(health, 'GET /health');
+
+  const card = await worker.fetch(request('/.well-known/mcp.json'), env, createExecutionContext());
+  assertBaseline(card, 'GET /.well-known/mcp.json');
+
+  const metadata = await worker.fetch(request('/.well-known/oauth-protected-resource/auth/mcp'), env, createExecutionContext());
+  assertBaseline(metadata, 'GET /.well-known/oauth-protected-resource/auth/mcp');
+  expect(metadata.headers.get('Cache-Control')).toBe('public, max-age=300');
+  expect(metadata.headers.get('Access-Control-Allow-Origin')).toBe('*');
+
+  const challenge = await worker.fetch(request('/.well-known/openai-apps-challenge'), env, createExecutionContext());
+  assertBaseline(challenge, 'GET /.well-known/openai-apps-challenge');
+  expect(challenge.headers.get('Cache-Control')).toBe('no-store');
+
+  const mcp = await worker.fetch(request('/mcp', { method: 'GET' }), env, createExecutionContext());
+  assertBaseline(mcp, 'GET /mcp');
+  expect(mcp.headers.get('Cache-Control')).toBe('no-store');
+
+  const authMcp = await worker.fetch(request('/auth/mcp', { method: 'POST' }), env, createExecutionContext());
+  assertBaseline(authMcp, 'POST /auth/mcp');
+  expect(authMcp.headers.get('Cache-Control')).toBe('no-store');
+
+  const missing = await worker.fetch(request('/missing'), env, createExecutionContext());
+  expect(missing.status).toBe(404);
+  assertBaseline(missing, 'GET /missing');
+
+  const asset = await worker.fetch(request('/logo.png'), env, createExecutionContext());
+  assertBaseline(asset, 'GET /logo.png');
+});

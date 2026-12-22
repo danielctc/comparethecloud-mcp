@@ -73,7 +73,9 @@ describe('protected resource metadata', () => {
     for (const [path, method] of [['/.well-known/oauth-protected-resource/auth/mcp', 'GET'], ['/auth/mcp', 'POST'], ['/auth/mcp', 'OPTIONS']] as const) {
       const response = await call(env, path, { method, token: method === 'POST' ? await server.mint() : undefined });
       expect(response.status, `${method} ${path}`).toBe(404);
-      expect([...response.headers.keys()], `${method} ${path}`).toEqual(['content-type']);
+      expect([...response.headers.keys()], `${method} ${path}`).toEqual([
+        'content-type', 'permissions-policy', 'referrer-policy', 'strict-transport-security', 'x-content-type-options',
+      ]);
       expect(await response.text()).toBe('{"error":"not_found"}');
     }
     expect(authCalls()).toBe(0);
