@@ -235,7 +235,14 @@ const route = async (request: Request, env: Env, ctx: ExecutionContext): Promise
   }
   const discovery = wellKnown(path, request.method, env);
   if (discovery) return discovery;
-  if (['/logo.png', '/logo-512.png', '/logo-400.png', '/favicon.ico', '/apple-touch-icon.png', '/walkthrough.mp4'].includes(path) && request.method === 'GET') return env.ASSETS.fetch(request);
+  if (['/logo.png', '/logo-512.png', '/logo-400.png', '/favicon.ico', '/apple-touch-icon.png', '/walkthrough.mp4'].includes(path) && request.method === 'GET') {
+    if (path === '/logo.png') {
+      const alias = new URL(request.url);
+      alias.pathname = '/logo-512.png';
+      return env.ASSETS.fetch(new Request(alias, request));
+    }
+    return env.ASSETS.fetch(request);
+  }
   return apiError(404, 'not_found', {});
 };
 export default {

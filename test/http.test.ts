@@ -172,3 +172,12 @@ it('applies baseline security headers across API, discovery, MCP, error and stat
   const asset = await worker.fetch(request('/logo.png'), env, createExecutionContext());
   assertBaseline(asset, 'GET /logo.png');
 });
+
+it('aliases GET /logo.png to /logo-512.png when fetching static assets', async () => {
+  const { env } = mockEnv();
+  const response = await worker.fetch(request('/logo.png'), env, createExecutionContext());
+  expect(response.status).toBe(200);
+  expect(env.ASSETS.fetch).toHaveBeenCalledTimes(1);
+  const forwarded = vi.mocked(env.ASSETS.fetch).mock.calls[0]![0] as Request;
+  expect(new URL(forwarded.url).pathname).toBe('/logo-512.png');
+});
