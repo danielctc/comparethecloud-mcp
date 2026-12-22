@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { dirname, resolve } from 'node:path';
+import { dirname, extname, resolve } from 'node:path';
+
+const TEXT_EXTENSIONS = new Set(['.ts', '.js', '.mjs', '.css', '.html', '.svg', '.json', '.txt', '.md', '.xml']);
 
 const version = '8.30.1';
 const checksums = {
@@ -36,10 +38,9 @@ await mkdir('.cache', { recursive: true });
 const snapshot = await mkdtemp(resolve('.cache/hygiene-'));
 try {
   for (const file of new Set(files)) {
-    const contents = await readFile(file);
     const destination = resolve(snapshot, file); await mkdir(dirname(destination), { recursive: true }); await cp(file, destination);
-    if (/^(src|public)\//.test(file) && !file.endsWith('.png')) {
-      const text = contents.toString('utf8');
+    if (/^(src|public)\//.test(file) && TEXT_EXTENSIONS.has(extname(file).toLowerCase())) {
+      const text = await readFile(file, 'utf8');
       assert.ok(!/purple/i.test(text), `Disallowed colour word in ${file}`);
       for (const match of text.matchAll(/#([a-f\d]{6}|[a-f\d]{3})\b/gi)) {
         const hex = match[1].length === 3 ? [...match[1]].map(char => char + char).join('') : match[1];
