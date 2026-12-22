@@ -3,7 +3,7 @@ import { SITE_URL, TIERS, type Env } from '../env';
 import { escapeHtml } from '../html';
 import { readUpTo } from './body';
 import { anonymousBucket } from './ip';
-import { generateKey, hashKey, storage, writeKey, type KeyRecord } from './keys';
+import { checkIpDenied, generateKey, hashKey, storage, writeKey, type KeyRecord } from './keys';
 import { QuotaUnavailable } from './limits';
 import type { RegistrationVerdict } from './quota';
 
@@ -96,9 +96,16 @@ export const register = Effect.fn('register')(function* (request: Request, env: 
   }).pipe(Effect.mapError(() => new RegistrationError({
     status: 400, message: 'Enter a name (2–80 characters), a valid work email and your intended use (10–500 characters), and agree to the terms and privacy policy.',
   })));
-  // Per IPv4 address or IPv6 /64, serialised in QuotaCounter so concurrent callers cannot overspend.
-  const ipBucket = `reg:${anonymousBucket(request.headers.get('CF-Connecting-IP'))}`;
-  const ipVerdict = yield* consumeRegistrationLimit(env, ipBucket, REGISTRATION_WINDOW_MS, REGISTRATION_IP_LIMIT);
+  // Per IPv4 address or IPv6 /64, checked against the deny list and serialised in QuotaCounter so concurrent callers cannot overspend.
+  const address = anonymousBucket(request.headers.get('CF-Connecting-IP'));
+  const ipStatus = yield* checkIpDenied(env, address);
+  if (ipStatus === 'denied') {
+    return yield* new RegistrationError({ status: 403, message: 'Access from this network is not permitted.' });
+  }
+  if (ipStatus === 'unavailable') {
+    return yield* new RegistrationError({ status: 503, message: UNAVAILABLE });
+  }
+  const ipVerdict = yield* consumeRegistrationLimit(env, `reg:${address}`, REGISTRATION_WINDOW_MS, REGISTRATION_IP_LIMIT);
   if (!ipVerdict.ok) return yield* new RegistrationError({ status: 429, message: TOO_MANY });
   const emailHash = yield* hashKey(details.email);
   const emailVerdict = yield* consumeRegistrationLimit(env, `reg:email:${emailHash}`, REGISTRATION_WINDOW_MS, REGISTRATION_EMAIL_LIMIT);

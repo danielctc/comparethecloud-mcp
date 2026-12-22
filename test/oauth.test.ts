@@ -124,7 +124,8 @@ describe('/auth/mcp', () => {
     const anonymous = await (await call(setup().env, '/mcp', { body: listTools })).text();
     expect(tools).toBe(anonymous);
     expect(new Set(rlKeys(env))).toEqual(new Set(['u:user_123']));
-    expect(env.RL_ANON.limit).not.toHaveBeenCalled();
+    // Only the cold JWKS fetch is metered per address; warm signed-in requests never touch RL_ANON.
+    expect(vi.mocked(env.RL_ANON.limit).mock.calls).toEqual([[{ key: 'jwks:ip:192.0.2.20' }]]);
   });
   it('forwards the u: bucket to www and spends the u: quota', async () => {
     const { env } = setup();
@@ -651,5 +652,171 @@ describe('with OAuth off', () => {
       expect(await response.json()).toEqual({ error: 'invalid_key', register: `${origin}/register` });
     }
     expect(authCalls()).toBe(0);
+  });
+});
+
+describe('IP deny list before OAuth and dashboard key verification', () => {
+  it.each<[string, () => Promise<string>]>([
+    ['an opaque access token', async () => 'opaqueAccessTokenFromBannedIp012345'],
+    ['a dashboard API key', async () => dashboardKey()],
+    ['a signed JWT', () => server.mint()],
+    ['a forged JWT', () => server.forge()],
+  ])('refuses a banned IP sending %s with 403 on /auth/mcp and /mcp without calling ctc-auth', async (_label, makeToken) => {
+    const { env, values, get } = setup();
+    values.set('deny:ip:192.0.2.20', 'abuse ban');
+    const token = await makeToken();
+    for (const path of ['/auth/mcp', '/mcp']) {
+      const response = await call(env, path, { token });
+      expect(response.status, path).toBe(403);
+      expect(await response.json(), path).toEqual({ error: 'denied', contact: 'https://www.comparethecloud.net/contact' });
+    }
+    expect(authCalls()).toBe(0);
+    expect(server.introspections).toHaveLength(0);
+    expect(server.jwksFetches).toBe(0);
+    expect(env.RL_KEY.limit).not.toHaveBeenCalled();
+    expect(get).toHaveBeenCalledWith('deny:ip:192.0.2.20');
+  });
+
+  it('refuses a banned IP sending a signed JWT after JWKS is cached without calling ctc-auth introspection', async () => {
+    const { env, values } = setup();
+    expect((await call(env, '/auth/mcp', { token: await server.mint({ sub: 'user_warm' }) })).status).toBe(200);
+    expect(server.jwksFetches).toBe(1);
+    expect(server.introspections).toHaveLength(1);
+    values.set('deny:ip:192.0.2.20', 'abuse ban');
+    const response = await call(env, '/auth/mcp', { token: await server.mint({ sub: 'user_banned_ip' }) });
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({ error: 'denied', contact: 'https://www.comparethecloud.net/contact' });
+    expect(server.introspections).toHaveLength(1);
+    expect(env.RL_KEY.limit).toHaveBeenCalledTimes(1);
+  });
+
+  it('runs the rate limiter before reading the deny list in a flood of opaque tokens, dashboard keys or cached JWTs', async () => {
+    const { env, get } = setup();
+    vi.mocked(env.RL_ANON.limit).mockResolvedValue({ success: false });
+    for (const token of ['randomOpaqueFlood0123456789abcdef', dashboardKey()]) {
+      const response = await call(env, '/auth/mcp', { token });
+      expect(response.status).toBe(429);
+    }
+    expect(get).not.toHaveBeenCalled();
+    expect(authCalls()).toBe(0);
+
+    // A cached JWT hit is cut off by RL_KEY before any KV read.
+    vi.mocked(env.RL_ANON.limit).mockResolvedValue({ success: true });
+    const jwt = await server.mint();
+    expect((await call(env, '/auth/mcp', { token: jwt })).status).toBe(200);
+    get.mockClear();
+    vi.mocked(env.RL_KEY.limit).mockResolvedValue({ success: false });
+    expect((await call(env, '/auth/mcp', { token: jwt })).status).toBe(429);
+    expect(get).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, (s: TestAuthServer) => Promise<string>]>([
+    ['an opaque access token', async s => {
+      const token = 'opaqueAccessTokenDuringKvOutage0123';
+      s.records.set(token, { active: true, sub: 'user_456', aud: [RESOURCE, USERINFO], iss: ISSUER, client_id: 'chatgpt', azp: 'chatgpt',
+        exp: Math.floor(Date.now() / 1_000) + 600, iat: Math.floor(Date.now() / 1_000), token_type: 'Bearer', scope: 'openid mcp:read' });
+      return token;
+    }],
+    ['a dashboard API key', async s => {
+      const key = dashboardKey();
+      s.records.set(key, { active: true, sub: 'user_789', token_type: 'api_key', scope: 'api_key', iat: 1 });
+      return key;
+    }],
+    ['a signed JWT', s => s.mint()],
+  ])('keeps initialise and tools/list working for %s during a KV outage while refusing tools/call with 503', async (_label, makeToken) => {
+    const { env, get } = setup();
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    get.mockRejectedValue(new Error('KV unavailable'));
+    upstream.mockClear();
+    const token = await makeToken(server);
+    expect((await call(env, '/auth/mcp', { token, body: initialise })).status).toBe(200);
+    expect((await call(env, '/auth/mcp', { token, body: listTools })).status).toBe(200);
+    const toolResponse = await call(env, '/auth/mcp', { token, body: search });
+    expect(toolResponse.status).toBe(503);
+    expect(await toolResponse.json()).toEqual({ error: 'service_unavailable' });
+    expect(upstream).not.toHaveBeenCalled();
+    expect(error).toHaveBeenCalledWith('deny_list_unavailable');
+  });
+
+  it('rate limits JWKS checks per address so a banned IP flooding forged tokens before keys load stops causing KV reads', async () => {
+    const { env, values, get } = setup();
+    values.set('deny:ip:192.0.2.20', 'abuse ban');
+    let jwksHits = 0;
+    vi.mocked(env.RL_ANON.limit).mockImplementation(async ({ key }) => {
+      if (key === 'jwks:ip:192.0.2.20') {
+        jwksHits += 1;
+        return { success: jwksHits <= 3 };
+      }
+      return { success: true };
+    });
+
+    for (let i = 0; i < 3; i += 1) {
+      const response = await call(env, '/auth/mcp', { token: await server.forge({ sub: `forged_${i}` }) });
+      expect(response.status).toBe(403);
+    }
+    expect(get).toHaveBeenCalledTimes(3);
+    get.mockClear();
+
+    for (let i = 3; i < 6; i += 1) {
+      const response = await call(env, '/auth/mcp', { token: await server.forge({ sub: `forged_${i}` }) });
+      expect(response.status).toBe(429);
+      expect(response.headers.get('Retry-After')).toBe('60');
+    }
+    expect(get).not.toHaveBeenCalled();
+    expect(authCalls()).toBe(0);
+    expect(server.jwksFetches).toBe(0);
+    expect(vi.mocked(env.RL_ANON.limit).mock.calls).toEqual(Array(6).fill([{ key: 'jwks:ip:192.0.2.20' }]));
+  });
+
+  it('checks deny:ip once on admission and never repeats it in recheck even when recheck misses both caches', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(new Date('2026-11-13T12:00:00Z'));
+    const { env, get } = setup();
+    const token = await server.mint();
+    const bytes = new TextEncoder().encode(search);
+    let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
+    const body = new ReadableStream<Uint8Array>({ start(c) { controller = c; } });
+    controller?.enqueue(bytes.slice(0, 16));
+    const pending = worker.fetch(
+      new Request(`${origin}/auth/mcp`, { method: 'POST', headers: headersFor(token), body, duplex: 'half' } as RequestInit),
+      env, createExecutionContext(),
+    );
+    await settle();
+    // Admission ran cold JWKS + introspection: deny:ip once before JWKS/introspection, deny:u once in authorise.
+    expect(get.mock.calls.map(([kvKey]) => kvKey)).toEqual(['deny:ip:192.0.2.20', 'deny:u:user_123']);
+    expect(server.jwksFetches).toBe(1);
+    expect(server.introspections).toHaveLength(1);
+
+    // Expire both the JWKS refresh window (10m) and introspection cache (59s) while the body is still arriving.
+    get.mockClear();
+    vi.setSystemTime(new Date('2026-11-13T12:11:00Z'));
+    controller?.enqueue(bytes.slice(16));
+    controller?.close();
+    const response = await pending;
+    expect(response.status).toBe(200);
+    await response.text();
+    // Recheck missed both caches and refreshed JWKS + introspected again, yet performed zero KV reads.
+    expect(server.jwksFetches).toBe(2);
+    expect(server.introspections).toHaveLength(2);
+    expect(get).not.toHaveBeenCalled();
+  });
+});
+
+describe('a sign-in key refresh that the address limiter refuses', () => {
+  it.each<[string, () => Promise<{ success: boolean }>]>([
+    ['is over its limit', async () => ({ success: false })],
+    ['fails', async () => { throw new Error('limiter down'); }],
+  ])('serves signed-in users on the keys it holds when a refresh is due and the address limiter %s', async (_label, answer) => {
+    vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(new Date('2026-11-13T12:00:00Z'));
+    const { env, values } = setup();
+    expect((await call(env, '/auth/mcp', { token: await server.mint({ sub: 'user_warm' }) })).status).toBe(200);
+    vi.setSystemTime(new Date('2026-11-13T12:11:00Z'));
+    vi.mocked(env.RL_ANON.limit).mockImplementation(answer);
+    expect((await call(env, '/auth/mcp', { token: await server.mint({ sub: 'user_shared_office' }) })).status).toBe(200);
+    expect(server.jwksFetches).toBe(1);
+    // The held keys are no way round a ban: the introspection step still refuses the address.
+    values.set('deny:ip:192.0.2.20', 'abuse ban');
+    const asked = server.introspections.length;
+    expect((await call(env, '/auth/mcp', { token: await server.mint({ sub: 'user_banned_office' }) })).status).toBe(403);
+    expect(server.introspections).toHaveLength(asked);
   });
 });
