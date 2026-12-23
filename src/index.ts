@@ -10,7 +10,7 @@ import { authorise, recheck, type AuthDecision } from './core/keys';
 import { callsIn, CONTACT_URL, enforceQuota, refundQuota, REFUSALS, settleLookup, type RpcId, type Usage } from './core/limits';
 import { METADATA_PATH, metadataUrl, oauthEnabled, protectedResourceMetadata, REQUIRED_SCOPE, RESOURCE_PATH } from './core/oauth';
 import { registerSafely } from './core/registration';
-import { landing, registrationFailure, registrationForm, registrationSuccess } from './html';
+import { landing, PAGE_STYLE_CSP_HASH, registrationFailure, registrationForm, registrationSuccess } from './html';
 import { createServer } from './mcp';
 
 export { QuotaCounter } from './core/quota';
@@ -21,15 +21,21 @@ const cors = {
   'Access-Control-Allow-Headers': 'Content-Type, Authorization, Mcp-Session-Id, Mcp-Protocol-Version',
   'Access-Control-Expose-Headers': 'Mcp-Session-Id, X-CTC-Tier, X-RateLimit-Policy, Retry-After',
 };
+const securityHeaders = {
+  'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
+  'X-Content-Type-Options': 'nosniff',
+  'Referrer-Policy': 'strict-origin-when-cross-origin',
+  'Permissions-Policy': 'accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()',
+};
 const html = (body: string, status = 200) => new Response(body, {
   status, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store',
-    'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
-    'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'strict-origin-when-cross-origin' },
+    'Content-Security-Policy': `default-src 'none'; style-src ${PAGE_STYLE_CSP_HASH}; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`,
+    'X-Frame-Options': 'DENY', 'Cross-Origin-Opener-Policy': 'same-origin' },
 });
-const tierHeaders = (tier: Tier) => ({ ...cors, 'X-CTC-Tier': tier, 'X-RateLimit-Policy': TIERS[tier].policy });
+const tierHeaders = (tier: Tier) => ({ ...cors, 'Cache-Control': 'no-store, no-transform', 'X-CTC-Tier': tier, 'X-RateLimit-Policy': TIERS[tier].policy });
 const anonymousHeaders = tierHeaders('anonymous');
-/** /auth/mcp also exposes its challenge, so a browser-based client can read where to sign in. /mcp keeps the
- *  shared headers byte for byte. */
+/** /auth/mcp also exposes WWW-Authenticate so a browser-based client can read where to sign in; /mcp uses
+ *  tierHeaders without it. */
 const signInHeaders = (headers: Record<string, string>) =>
   ({ ...headers, 'Access-Control-Expose-Headers': `${cors['Access-Control-Expose-Headers']}, WWW-Authenticate` });
 /** RFC 6750 and RFC 9728: a 401 from /auth/mcp names its metadata, which names ctc-auth. */
@@ -219,7 +225,7 @@ const mcpEndpoint = async (request: Request, env: Env, ctx: ExecutionContext, si
   };
   // Admission comes from the headers alone (minute rate, deny list, credential), so a caller refused for any of
   // them never has a byte of its upload read.
-  const admitted = await decide(authorise(request, env, connectors, client));
+  const admitted = await decide(authorise(request, env, connectors, client, waitUntil));
   if (!admitted) return unavailable();
   const refused = turnedAway(admitted);
   if (refused) return refused;
@@ -229,7 +235,7 @@ const mcpEndpoint = async (request: Request, env: Env, ctx: ExecutionContext, si
   if (body === 'timed_out') return apiError(408, 'request_timeout', headers);
   // The credential again once the upload is in, so a grant withdrawn or a key revoked while it arrived stops the
   // request before any tool runs. A request with no body had nothing to wait for.
-  const decision = hasJsonBody(request) ? await decide(recheck(request, env, connectors, admitted, client)) : admitted;
+  const decision = hasJsonBody(request) ? await decide(recheck(request, env, connectors, admitted, client, waitUntil)) : admitted;
   if (!decision) return unavailable();
   const refusedAfterUpload = turnedAway(decision);
   if (refusedAfterUpload) return refusedAfterUpload;
@@ -237,32 +243,35 @@ const mcpEndpoint = async (request: Request, env: Env, ctx: ExecutionContext, si
   if (metered instanceof Response) return metered;
   return serve(request, env, ctx, { origin, caller, headers, ...metered });
 };
+const route = async (request: Request, env: Env, ctx: ExecutionContext): Promise<Response> => {
+  const path = new URL(request.url).pathname;
+  // /auth/mcp exists only with OAuth on; otherwise it is the plain 404 it is today.
+  if (path === '/mcp' || (path === RESOURCE_PATH && oauthEnabled(env))) return mcpEndpoint(request, env, ctx, path === RESOURCE_PATH);
+  if (path === '/health' && request.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors });
+  if (path === '/health' && request.method === 'GET') {
+    return Response.json({ ok: true, version, upstream: env.SITE_ORIGIN }, { headers: cors });
+  }
+  if (path === '/' && request.method === 'GET') return html(landing(env.PUBLIC_ORIGIN, oauthEnabled(env)));
+  if (path === '/register' && request.method === 'GET') return html(registrationForm());
+  if (path === '/register' && request.method === 'POST') {
+    const outcome = await Effect.runPromise(registerSafely(request, env));
+    if (outcome.sent) return html(registrationSuccess());
+    return html(outcome.status >= 500 ? registrationFailure() : registrationForm('message' in outcome ? outcome.message : ''), outcome.status);
+  }
+  const discovery = wellKnown(path, request.method, env);
+  if (discovery) return discovery;
+  if (['/logo.png', '/logo-512.png', '/logo-400.png', '/favicon.ico', '/apple-touch-icon.png', '/walkthrough.mp4'].includes(path) && request.method === 'GET') {
+    if (path === '/logo.png') {
+      const alias = new URL(request.url);
+      alias.pathname = '/logo-512.png';
+      return env.ASSETS.fetch(new Request(alias, request));
+    }
+    return env.ASSETS.fetch(request);
+  }
+  return apiError(404, 'not_found', {});
+};
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-    const path = new URL(request.url).pathname;
-    // /auth/mcp exists only with OAuth on; otherwise it is the plain 404 it is today.
-    if (path === '/mcp' || (path === RESOURCE_PATH && oauthEnabled(env))) return mcpEndpoint(request, env, ctx, path === RESOURCE_PATH);
-    if (path === '/health' && request.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors });
-    if (path === '/health' && request.method === 'GET') {
-      return Response.json({ ok: true, version, upstream: env.SITE_ORIGIN }, { headers: cors });
-    }
-    if (path === '/' && request.method === 'GET') return html(landing(env.PUBLIC_ORIGIN, oauthEnabled(env)));
-    if (path === '/register' && request.method === 'GET') return html(registrationForm());
-    if (path === '/register' && request.method === 'POST') {
-      const outcome = await Effect.runPromise(registerSafely(request, env));
-      if (outcome.sent) return html(registrationSuccess());
-      return html(outcome.status >= 500 ? registrationFailure() : registrationForm('message' in outcome ? outcome.message : ''), outcome.status);
-    }
-    const discovery = wellKnown(path, request.method, env);
-    if (discovery) return discovery;
-    if (['/logo.png', '/logo-512.png', '/logo-400.png', '/favicon.ico', '/apple-touch-icon.png', '/walkthrough.mp4'].includes(path) && request.method === 'GET') {
-      if (path === '/logo.png') {
-        const alias = new URL(request.url);
-        alias.pathname = '/logo-512.png';
-        return env.ASSETS.fetch(new Request(alias, request));
-      }
-      return env.ASSETS.fetch(request);
-    }
-    return apiError(404, 'not_found', {});
+    return decorate(await route(request, env, ctx), securityHeaders);
   },
 } satisfies ExportedHandler<Env>;

@@ -2,7 +2,7 @@ import { Clock, Effect, Schema } from 'effect';
 import type { Env, Caller } from '../env';
 import { clientAddress, inPrefixIndex, type CidrPrefixIndex, type ClientAddress } from './ip';
 import { QUOTAS, type LimitProfile } from './limits';
-import { AddressDenied, identifyBearer, oauthEnabled, type AuthUnavailable } from './oauth';
+import { AddressDenied, identifyBearer, oauthEnabled, type AuthUnavailable, type WaitUntil } from './oauth';
 
 export const KeyRecord = Schema.Struct({
   name: Schema.String, email: Schema.String, org: Schema.String, use: Schema.String,
@@ -97,7 +97,7 @@ type Credential =
   | { bucket: string; addressChecked?: true }
   | { status: 401 | 403 | 429; error: 'invalid_key' | 'insufficient_scope' | 'denied' | 'rate_limited' };
 const invalid: Credential = { status: 401, error: 'invalid_key' };
-const credentialBucket = Effect.fnUntraced(function* (env: Env, header: string, client: ClientAddress, connectors: ConnectorSource, checkDeny = true): Effect.fn.Return<Credential, StorageError | AuthUnavailable> {
+const credentialBucket = Effect.fnUntraced(function* (env: Env, header: string, client: ClientAddress, connectors: ConnectorSource, checkDeny = true, waitUntil?: WaitUntil): Effect.fn.Return<Credential, StorageError | AuthUnavailable> {
   const match = /^Bearer (ctc_[A-Za-z0-9]{40})$/i.exec(header);
   if (!match && oauthEnabled(env)) {
     // An OAuth access token or a dashboard key, both vouched for by ctc-auth: the bucket is the user. Each
@@ -125,7 +125,7 @@ const credentialBucket = Effect.fnUntraced(function* (env: Env, header: string, 
       user: (sub: string) => spend(env.RL_INTROSPECT, `u:${sub}`),
       jwks: spendAddress('jwks'),
     };
-    return yield* identifyBearer(env, header, meters).pipe(
+    return yield* identifyBearer(env, header, meters, waitUntil).pipe(
       Effect.map((verdict): Credential => verdict.kind === 'user'
         ? (addressChecked ? { bucket: `u:${verdict.sub}`, addressChecked: true } : { bucket: `u:${verdict.sub}` })
         : verdict.kind === 'insufficient_scope' ? { status: 403, error: 'insufficient_scope' } : invalid),
@@ -156,6 +156,7 @@ export const authorise = Effect.fn('authorise')(function* (
   env: Env,
   connectors: ConnectorSource,
   client: ClientAddress = clientAddress(request.headers.get('CF-Connecting-IP')),
+  waitUntil?: WaitUntil,
 ): Effect.fn.Return<AuthDecision, StorageError | AuthUnavailable> {
   const header = request.headers.get('Authorization');
   const caller: Caller = header !== null
@@ -163,7 +164,7 @@ export const authorise = Effect.fn('authorise')(function* (
     : { tier: 'anonymous', limits: yield* addressLimitsOf(client, connectors), bucket: client.bucket };
   let addressChecked = false;
   if (header !== null) {
-    const credential = yield* credentialBucket(env, header, client, connectors);
+    const credential = yield* credentialBucket(env, header, client, connectors, true, waitUntil);
     if ('status' in credential) return { caller, ...credential };
     caller.bucket = credential.bucket;
     addressChecked = credential.addressChecked === true;
@@ -187,10 +188,11 @@ export const recheck = Effect.fn('recheck')(function* (
   connectors: ConnectorSource,
   admitted: AuthDecision,
   client: ClientAddress = clientAddress(request.headers.get('CF-Connecting-IP')),
+  waitUntil?: WaitUntil,
 ): Effect.fn.Return<AuthDecision, StorageError | AuthUnavailable> {
   const header = request.headers.get('Authorization');
   if (header === null) return admitted;
-  const credential = yield* credentialBucket(env, header, client, connectors, false);
+  const credential = yield* credentialBucket(env, header, client, connectors, false, waitUntil);
   if ('status' in credential) return { caller: admitted.caller, ...credential };
   return credential.bucket === admitted.caller.bucket ? admitted : { caller: admitted.caller, ...invalid };
 });
