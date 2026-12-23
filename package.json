@@ -28,7 +28,7 @@
     "@types/node": "^26.0.0",
     "ajv": "^8.17.1",
     "ajv-formats": "^3.0.1",
-    "oxlint": "^1.92.0",
+    "oxlint": "^1.98.0",
     "typescript": "^7.0.2",
     "vitest": "^4.1.0",
     "wrangler": "^4.165.0"
