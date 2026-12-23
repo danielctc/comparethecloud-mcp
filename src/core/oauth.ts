@@ -73,6 +73,8 @@ export class AddressDenied extends Schema.TaggedError<AddressDenied>()('AddressD
 class IntrospectionFailed extends Schema.TaggedError<IntrospectionFailed>()('IntrospectionFailed', {}) {}
 /** Spends one introspection from a minute's allowance; true when it may go ahead. */
 export type Admit = Effect.Effect<boolean, unknown>;
+/** Registers background work with the Worker's ExecutionContext without blocking the response. */
+export type WaitUntil = (promise: Promise<unknown>) => void;
 /** Where a credential's cache misses are metered: per address for anything any string can reach, per user for a
  *  JWT, which only gets as far as introspection once its signature holds. */
 export interface Meters { address: Admit; user: (sub: string) => Admit; jwks?: Admit }
@@ -119,7 +121,9 @@ const userSubject = ({ sub, client_id: clientId, azp }: Claims): Option.Option<s
 // Per-isolate caches. The JWKS is public. Introspection answers are keyed on a SHA-256 of the token, never the
 // token itself, kept apart for verified JWTs and for credentials any string can reach, and bounded so a spray of
 // junk cannot grow the isolate's memory or push out the answers for real users.
-let jwks: ReturnType<typeof createLocalJWKSet> | undefined;
+type LocalJWKSet = ReturnType<typeof createLocalJWKSet>;
+type LoadedJwks = { keys: LocalJWKSet; refresh?: Promise<Option.Option<LocalJWKSet>> };
+let jwks: LocalJWKSet | undefined;
 /** When the key set is next fetched: 10 minutes after a good fetch, 60 seconds after a failed refresh of keys
  *  already held, 10 seconds after a failed first fetch. The failure deadline is set as a fetch starts. */
 let refreshAt = -Infinity;
@@ -184,44 +188,64 @@ const admitFetch = (admitJwks: Admit, forced: boolean) => admitJwks.pipe(
   Effect.flatMap(admitted => admitted ? Effect.succeed(undefined) : Effect.fail(new IntrospectionThrottled({}))),
   Effect.catch(cause => jwks && !forced && !(cause instanceof AddressDenied) ? Effect.succeed(jwks) : Effect.fail(cause)),
 );
-const loadJwks = Effect.fnUntraced(function* (force: boolean, admitJwks?: Admit) {
+const fetchJwks = (now: number, claim: number) =>
+  fetchText(JWKS_URL, { headers: { Accept: 'application/json' } }).pipe(
+    Effect.flatMap(text => Effect.try({
+      // SAFETY: createLocalJWKSet validates the set's shape itself and throws on anything that is not one.
+      try: () => createLocalJWKSet(JSON.parse(text) as JSONWebKeySet), catch: () => new AuthUnavailable({}),
+    })),
+    Effect.option,
+    // A failed refresh keeps the last good keys: they are still the issuer's, and every token is introspected
+    // anyway. The keys and the end of the claim change together, so a waiting request never sees one without the
+    // other.
+    Effect.tap(fetched => Effect.sync(() => {
+      if (Option.isSome(fetched)) { jwks = fetched.value; refreshAt = now + JWKS_FRESH_MS; retryAt = -Infinity; }
+      if (loadingUntil === claim) loadingUntil = -Infinity;
+    })),
+    Effect.ensuring(Effect.sync(() => { if (loadingUntil === claim) loadingUntil = -Infinity; })),
+  );
+/** The keys already held, when no fetch may start now. With none held, or an unknown kid to settle, a retryable 503. */
+const heldKeys = (forced: boolean): Effect.Effect<LoadedJwks, AuthUnavailable> =>
+  forced || !jwks ? Effect.fail(new AuthUnavailable({})) : Effect.succeed({ keys: jwks });
+/** Claim the fetch before starting it, so every request that arrives meanwhile sees it, and a failure's retry
+ *  deadline already stands. */
+const claimFetch = (now: number, forced: boolean) => {
+  if (forced) lastForcedAt = now;
+  loadingUntil = now + JWKS_IN_FLIGHT_MS;
+  jwksWaiters = 0;
+  retryAt = now + (jwks ? JWKS_FORCED_COOLDOWN_MS : JWKS_RETRY_MS);
+  refreshAt = retryAt;
+  return loadingUntil;
+};
+const loadJwks = Effect.fnUntraced(function* (force: boolean, admitJwks?: Admit, waitUntil?: WaitUntil): Effect.fn.Return<LoadedJwks, AuthUnavailable | IntrospectionThrottled | AddressDenied> {
   const canFetch = (now: number, forced: boolean) =>
     !(now < loadingUntil || (forced ? now - lastForcedAt < JWKS_FORCED_COOLDOWN_MS || now < retryAt : now < refreshAt));
   let now = yield* awaitLoad();
   // An unknown kid forces a refetch (with keys held, so it is a refetch), at most once a minute and never inside
   // a failed fetch's backoff; anything else waits for refreshAt.
   let forced = force && jwks !== undefined;
-  if (!canFetch(now, forced)) return forced || !jwks ? yield* new AuthUnavailable({}) : jwks;
+  if (!canFetch(now, forced)) return yield* heldKeys(forced);
   if (admitJwks) {
     const held = yield* admitFetch(admitJwks, forced);
-    if (held) return held;
+    if (held) return { keys: held };
     // Another request may have claimed the fetch while admitJwks ran; re-check before claiming.
     now = yield* awaitLoad();
     forced = force && jwks !== undefined;
-    if (!canFetch(now, forced)) return forced || !jwks ? yield* new AuthUnavailable({}) : jwks;
+    if (!canFetch(now, forced)) return yield* heldKeys(forced);
   }
-  if (forced) lastForcedAt = now;
-  // Claimed before fetching, so every request that arrives meanwhile sees the fetch, and a failure's retry
-  // deadline already stands.
-  loadingUntil = now + JWKS_IN_FLIGHT_MS;
-  jwksWaiters = 0;
-  retryAt = now + (jwks ? JWKS_FORCED_COOLDOWN_MS : JWKS_RETRY_MS);
-  refreshAt = retryAt;
-  const fetched = yield* fetchText(JWKS_URL, { headers: { Accept: 'application/json' } }).pipe(
-    Effect.flatMap(text => Effect.try({
-      // SAFETY: createLocalJWKSet validates the set's shape itself and throws on anything that is not one.
-      try: () => createLocalJWKSet(JSON.parse(text) as JSONWebKeySet), catch: () => new AuthUnavailable({}),
-    })),
-    Effect.option,
-  );
-  // A failed refresh keeps the last good keys: they are still the issuer's, and every token is introspected
-  // anyway. With none ever fetched there is nothing to verify against, so the request fails closed, and so does a
-  // forced refetch for an unknown kid: the old keys cannot settle whether the token is good. The keys and the
-  // end of the claim change together, so a waiting request never sees one without the other.
-  if (Option.isSome(fetched)) { jwks = fetched.value; refreshAt = now + JWKS_FRESH_MS; retryAt = -Infinity; }
-  loadingUntil = -Infinity;
+  const claim = claimFetch(now, forced);
+  // Routine refresh on a warm isolate runs in the background via waitUntil so live requests return on the cached
+  // keys immediately. Cold starts, forced unknown-kid refetches, and callers without waitUntil stay synchronous.
+  if (!force && jwks && waitUntil) {
+    const refresh = Effect.runPromise(fetchJwks(now, claim));
+    waitUntil(refresh);
+    return { keys: jwks, refresh };
+  }
+  const fetched = yield* fetchJwks(now, claim);
+  // With no keys ever fetched there is nothing to verify against, so the request fails closed, and so does a
+  // forced refetch for an unknown kid: the old keys cannot settle whether the token is good.
   if (force && Option.isNone(fetched)) return yield* new AuthUnavailable({});
-  return jwks ?? (yield* new AuthUnavailable({}));
+  return jwks ? { keys: jwks } : yield* new AuthUnavailable({});
 });
 
 const encoder = new TextEncoder();
@@ -266,24 +290,37 @@ const introspect = Effect.fnUntraced(function* (env: Env, token: string, options
 
 /** The local half of a JWT check: signature against the JWKS, issuer, audience, typ, expiry. None means the
  *  token is bad (401); AuthUnavailable means there were no keys to check it against (503). */
-const verifyLocally = Effect.fnUntraced(function* (env: Env, token: string, admitJwks?: Admit): Effect.fn.Return<Option.Option<Claims>, AuthUnavailable | IntrospectionThrottled | AddressDenied> {
+const verifyLocally = Effect.fnUntraced(function* (env: Env, token: string, admitJwks?: Admit, waitUntil?: WaitUntil): Effect.fn.Return<Option.Option<Claims>, AuthUnavailable | IntrospectionThrottled | AddressDenied> {
   // A token whose header is unreadable or names an algorithm this server never accepts is refused before any
   // key is fetched.
   const header = Option.liftThrowable(decodeProtectedHeader)(token);
   if (Option.isNone(header) || !Predicate.isString(header.value.alg) || !ALGORITHMS.includes(header.value.alg)) return Option.none();
   const now = yield* Clock.currentTimeMillis;
-  const verify = (force: boolean) => loadJwks(force, admitJwks).pipe(Effect.flatMap(keys => Effect.tryPromise({
+  const checkSignature = (keys: LocalJWKSet) => Effect.tryPromise({
     try: () => jwtVerify(token, keys, {
       issuer: AUTH_ISSUER, audience: resourceId(env), algorithms: ALGORITHMS, typ: 'at+jwt',
       requiredClaims: ['sub', 'exp'], currentDate: new Date(now),
     }),
     catch: cause => cause,
-  })));
-  return yield* verify(false).pipe(
-    // An unknown kid is a rotation or a forgery. One refetch a minute settles which; inside that minute, or while
-    // a fetch is running, loadJwks answers a retryable 503, so a client holding a token from a just-rotated key
-    // does not discard it.
-    Effect.catch(cause => cause instanceof errors.JWKSNoMatchingKey ? verify(true) : Effect.fail(cause)),
+  });
+  const initial = yield* loadJwks(false, admitJwks, waitUntil);
+  return yield* checkSignature(initial.keys).pipe(
+    // An unknown kid is a rotation or a forgery. If this request just started a background refresh, await that
+    // same request's refresh before deciding; otherwise one forced refetch a minute settles which. Inside that
+    // minute, or while another request's fetch is running, loadJwks answers a retryable 503, so a client holding
+    // a token from a just-rotated key does not discard it.
+    Effect.catch(cause => {
+      if (!(cause instanceof errors.JWKSNoMatchingKey)) return Effect.fail(cause);
+      if (initial.refresh) {
+        return Effect.promise(() => initial.refresh!).pipe(
+          Effect.flatMap(Option.match({
+            onNone: () => Effect.fail(new AuthUnavailable({})),
+            onSome: checkSignature,
+          })),
+        );
+      }
+      return loadJwks(true, admitJwks, waitUntil).pipe(Effect.flatMap(loaded => checkSignature(loaded.keys)));
+    }),
     // A payload whose claims have the wrong types is as bad as a bad signature.
     Effect.map(result => decodeClaims(result.payload)),
     // Only a missing key set is ctc-auth's fault; every other failure is the token's.
@@ -303,8 +340,8 @@ const judgeClaims = (env: Env, claims: Claims): Verdict => {
 
 /** A JWT: verified locally, then always introspected, before scope is judged, so a revoked token is told to sign
  *  in again (401) rather than to ask for more scope (403). The answer, not the token, decides. */
-const verifyJwt = Effect.fnUntraced(function* (env: Env, token: string, meters: Meters): Effect.fn.Return<Verdict, AuthUnavailable | IntrospectionThrottled | AddressDenied> {
-  const verified = yield* verifyLocally(env, token, meters.jwks);
+const verifyJwt = Effect.fnUntraced(function* (env: Env, token: string, meters: Meters, waitUntil?: WaitUntil): Effect.fn.Return<Verdict, AuthUnavailable | IntrospectionThrottled | AddressDenied> {
+  const verified = yield* verifyLocally(env, token, meters.jwks, waitUntil);
   if (Option.isNone(verified)) return invalid;
   const local = judgeClaims(env, verified.value);
   const subject = userSubject(verified.value);
@@ -336,7 +373,7 @@ const verifyDashboardKey = Effect.fnUntraced(function* (env: Env, token: string,
 
 /** Who an Authorization header that is not a legacy key belongs to. AuthUnavailable means ctc-auth gave no clean
  *  answer (503); IntrospectionThrottled means the allowance for the minute is spent (429). */
-export const identifyBearer = Effect.fn('identifyBearer')(function* (env: Env, header: string, meters: Meters): Effect.fn.Return<Verdict, AuthUnavailable | IntrospectionThrottled | AddressDenied> {
+export const identifyBearer = Effect.fn('identifyBearer')(function* (env: Env, header: string, meters: Meters, waitUntil?: WaitUntil): Effect.fn.Return<Verdict, AuthUnavailable | IntrospectionThrottled | AddressDenied> {
   const token = BEARER.exec(header)?.[1];
   if (token === undefined || token.length > MAX_TOKEN_LENGTH) return invalid;
   if (DASHBOARD_KEY.test(token)) return yield* verifyDashboardKey(env, token, meters);
@@ -344,6 +381,6 @@ export const identifyBearer = Effect.fn('identifyBearer')(function* (env: Env, h
   if (token.startsWith('ctc_')) return invalid;
   // ctc-auth's opaque tokens carry no dots, so anything dotted is a JWT or junk; either way it is checked
   // locally, and a token that fails there (alg none, a missing signature) never reaches introspection.
-  if (token.includes('.')) return yield* verifyJwt(env, token, meters);
+  if (token.includes('.')) return yield* verifyJwt(env, token, meters, waitUntil);
   return yield* verifyOpaque(env, token, meters);
 });

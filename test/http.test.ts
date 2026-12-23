@@ -1,3 +1,7 @@
+import { execFileSync } from 'node:child_process';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { Effect } from 'effect';
 import worker from '../src/index';
@@ -107,6 +111,163 @@ it('serves only the exact OpenAI challenge token when configured', async () => {
   const response = await worker.fetch(request(path), env, createExecutionContext());
   expect(response.headers.get('Content-Type')).toMatch(/^text\/plain/);
   expect(await response.text()).toBe(env.OPENAI_APPS_CHALLENGE);
+});
+
+it('blocks cached and previously orphaned active keys immediately when deny:k:<sha256(email)> is set', async () => {
+  const { env, values } = mockEnv();
+  const cachedKey = `ctc_${'a'.repeat(40)}`;
+  const orphanedKey = `ctc_${'b'.repeat(40)}`;
+  const cachedHash = await Effect.runPromise(hashKey(cachedKey));
+  const orphanedHash = await Effect.runPromise(hashKey(orphanedKey));
+  const emailHash = await Effect.runPromise(hashKey(record.email));
+  values.set(`key:${cachedHash}`, JSON.stringify(record));
+  values.set(`key:${orphanedHash}`, JSON.stringify(record));
+  // Warm legacyKeyCache for cachedKey; orphanedKey is active in KV but absent from email:<email>.
+  vi.mocked(env.RL_KEY.limit).mockResolvedValueOnce({ success: false });
+  const warm = await worker.fetch(request('/mcp', { headers: { Authorization: `Bearer ${cachedKey}` } }), env, createExecutionContext());
+  expect(warm.status).toBe(429);
+  values.set(`deny:k:${emailHash}`, 'revoked');
+  const blockedCached = await worker.fetch(request('/mcp', { headers: { Authorization: `Bearer ${cachedKey}` } }), env, createExecutionContext());
+  expect(blockedCached.status).toBe(403);
+  expect(await blockedCached.json()).toMatchObject({ error: 'denied' });
+  const blockedOrphaned = await worker.fetch(request('/mcp', { headers: { Authorization: `Bearer ${orphanedKey}` } }), env, createExecutionContext());
+  expect(blockedOrphaned.status).toBe(403);
+  expect(await blockedOrphaned.json()).toMatchObject({ error: 'denied' });
+});
+
+const runRevokeScript = (email: string, values: Map<string, string>, options?: { disableWordSplit?: boolean; checkOuterShellSurvives?: boolean }) => {
+  const script = execFileSync(process.execPath, ['scripts/revoke-key.mjs', email], { encoding: 'utf8' });
+  const dir = mkdtempSync(join(tmpdir(), 'ctc-revoke-'));
+  try {
+    const storePath = join(dir, 'kv.json');
+    writeFileSync(storePath, JSON.stringify(Object.fromEntries(values)));
+    const fakeNpx = join(dir, 'npx');
+    writeFileSync(fakeNpx, `#!/usr/bin/env node
+import { readFileSync, writeFileSync } from 'node:fs';
+const args = process.argv.slice(2);
+const store = JSON.parse(readFileSync(${JSON.stringify(storePath)}, 'utf8'));
+if (args[0] === 'wrangler' && args[1] === 'kv' && args[2] === 'key' && args[3] === 'get') {
+  const key = args[4];
+  if (!(key in store)) { console.error('not found'); process.exit(1); }
+  process.stdout.write(store[key]);
+} else if (args[0] === 'wrangler' && args[1] === 'kv' && args[2] === 'key' && args[3] === 'put') {
+  store[args[4]] = args[5];
+  writeFileSync(${JSON.stringify(storePath)}, JSON.stringify(store));
+} else {
+  console.error('unexpected command', args); process.exit(1);
+}
+`);
+    chmodSync(fakeNpx, 0o755);
+    const command = [
+      options?.disableWordSplit ? "IFS=''" : '',
+      script,
+      options?.checkOuterShellSurvives ? 'rc=$?; printf "OUTER_SHELL_ALIVE:%s\\n" "$rc"; exit "$rc"' : '',
+    ].filter(Boolean).join('\n');
+    let exitCode = 0;
+    let stdout = '';
+    try {
+      stdout = execFileSync('/bin/sh', ['-c', command], { env: { ...process.env, PATH: `${dir}:${process.env.PATH ?? ''}` }, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] });
+    } catch (error) {
+      const execError = error as { status?: number; stdout?: string };
+      exitCode = execError.status ?? 1;
+      stdout = execError.stdout ?? '';
+    }
+    const updated = JSON.parse(readFileSync(storePath, 'utf8')) as Record<string, string>;
+    values.clear();
+    for (const [k, v] of Object.entries(updated)) values.set(k, v);
+    return { script, exitCode, stdout };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+};
+
+it.each([
+  ['a legacy single-hash entry', 'legacy'],
+  ['a JSON array of multiple hashes', 'array'],
+])('revokes every listed key and sets deny:k:<sha256(email)> via revoke-key.mjs for %s', async (_label, mode) => {
+  const { env, values } = mockEnv();
+  const keyOne = `ctc_${'c'.repeat(40)}`;
+  const keyTwo = `ctc_${'d'.repeat(40)}`;
+  const orphanedKey = `ctc_${'e'.repeat(40)}`;
+  const hashOne = await Effect.runPromise(hashKey(keyOne));
+  const hashTwo = await Effect.runPromise(hashKey(keyTwo));
+  const orphanedHash = await Effect.runPromise(hashKey(orphanedKey));
+  const emailHash = await Effect.runPromise(hashKey(record.email));
+  values.set(`key:${hashOne}`, JSON.stringify(record));
+  values.set(`key:${orphanedHash}`, JSON.stringify(record));
+  if (mode === 'legacy') {
+    values.set(`email:${record.email}`, hashOne);
+  } else {
+    values.set(`key:${hashTwo}`, JSON.stringify(record));
+    values.set(`email:${record.email}`, JSON.stringify([hashOne, hashTwo]));
+  }
+  const { script, exitCode } = runRevokeScript(record.email, values, { disableWordSplit: true });
+  expect(exitCode).toBe(0);
+  expect(script).toContain("sh <<'EOF'");
+  expect(script).toContain('while IFS= read -r ctc_key_hash');
+  expect(script.toLowerCase()).not.toContain('immediately');
+  expect(script).toContain(`deny:k:${emailHash}`);
+  expect(script).toContain(`wrangler kv key delete 'deny:k:${emailHash}' --binding MCP_KEYS --remote`);
+  expect(script).toMatch(/missing from the list.*within about a minute.*will work again/i);
+  const shBody = script.match(/sh <<'EOF'\n([\s\S]*?)\nEOF/)?.[1] ?? '';
+  const wranglerLines = shBody.split('\n').filter(line => line.includes('npx wrangler '));
+  expect(wranglerLines).toHaveLength(4);
+  for (const line of wranglerLines) expect(line).toContain('</dev/null');
+  expect(JSON.parse(values.get(`key:${hashOne}`)!)).toEqual({ ...record, status: 'revoked' });
+  if (mode === 'array') expect(JSON.parse(values.get(`key:${hashTwo}`)!)).toEqual({ ...record, status: 'revoked' });
+  expect(values.get(`deny:k:${emailHash}`)).toBeDefined();
+  // All listed keys and any historical orphaned key are now refused by the Worker.
+  expect((await worker.fetch(request('/mcp', { headers: { Authorization: `Bearer ${keyOne}` } }), env, createExecutionContext())).status).toBe(401);
+  if (mode === 'array') {
+    expect((await worker.fetch(request('/mcp', { headers: { Authorization: `Bearer ${keyTwo}` } }), env, createExecutionContext())).status).toBe(401);
+  }
+  expect((await worker.fetch(request('/mcp', { headers: { Authorization: `Bearer ${orphanedKey}` } }), env, createExecutionContext())).status).toBe(403);
+});
+
+it('never prints an email address outside single quotes in revoke-key.mjs output', () => {
+  const trickyEmail = 'a`id`$(whoami)@example.test';
+  const script = execFileSync(process.execPath, ['scripts/revoke-key.mjs', trickyEmail], { encoding: 'utf8' });
+  const quotedEmailKey = `'email:${trickyEmail}'`;
+  expect(script).toContain(`npx wrangler kv key get ${quotedEmailKey} --binding MCP_KEYS --remote --text </dev/null`);
+  const withoutQuotedEmail = script.replaceAll(quotedEmailKey, '');
+  expect(withoutQuotedEmail).not.toContain(trickyEmail);
+  expect(withoutQuotedEmail).not.toContain('`id`');
+  expect(withoutQuotedEmail).not.toContain('$(whoami)');
+});
+
+it('sets deny:k:<sha256(email)> first and revokes remaining readable keys even when a key record is missing or unreadable', async () => {
+  const { env, values } = mockEnv();
+  const missingHash = 'f'.repeat(64);
+  const corruptHash = '0'.repeat(64);
+  const validKey = `ctc_${'f'.repeat(40)}`;
+  const orphanedKey = `ctc_${'g'.repeat(40)}`;
+  const validHash = await Effect.runPromise(hashKey(validKey));
+  const orphanedHash = await Effect.runPromise(hashKey(orphanedKey));
+  const emailHash = await Effect.runPromise(hashKey(record.email));
+  values.set(`email:${record.email}`, JSON.stringify([missingHash, corruptHash, validHash]));
+  values.set(`key:${corruptHash}`, '{not-json');
+  values.set(`key:${validHash}`, JSON.stringify(record));
+  values.set(`key:${orphanedHash}`, JSON.stringify(record));
+  const { exitCode, stdout } = runRevokeScript(record.email, values, { disableWordSplit: true, checkOuterShellSurvives: true });
+  expect(exitCode).not.toBe(0);
+  expect(stdout).toContain('OUTER_SHELL_ALIVE:1');
+  expect(values.get(`deny:k:${emailHash}`)).toBe('revoked');
+  expect(JSON.parse(values.get(`key:${validHash}`)!)).toEqual({ ...record, status: 'revoked' });
+  expect((await worker.fetch(request('/mcp', { headers: { Authorization: `Bearer ${validKey}` } }), env, createExecutionContext())).status).toBe(401);
+  expect((await worker.fetch(request('/mcp', { headers: { Authorization: `Bearer ${orphanedKey}` } }), env, createExecutionContext())).status).toBe(403);
+});
+
+it('sets deny:k:<sha256(email)> even when email:<email> is missing', async () => {
+  const { env, values } = mockEnv();
+  const orphanedKey = `ctc_${'h'.repeat(40)}`;
+  const orphanedHash = await Effect.runPromise(hashKey(orphanedKey));
+  const emailHash = await Effect.runPromise(hashKey(record.email));
+  values.set(`key:${orphanedHash}`, JSON.stringify(record));
+  const { exitCode, stdout } = runRevokeScript(record.email, values, { checkOuterShellSurvives: true });
+  expect(exitCode).not.toBe(0);
+  expect(stdout).toContain('OUTER_SHELL_ALIVE:1');
+  expect(values.get(`deny:k:${emailHash}`)).toBe('revoked');
+  expect((await worker.fetch(request('/mcp', { headers: { Authorization: `Bearer ${orphanedKey}` } }), env, createExecutionContext())).status).toBe(403);
 });
 
 it.each(['/', '/register'])('returns hardened browser security headers and a hashed style CSP on %s', async path => {
