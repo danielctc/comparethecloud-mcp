@@ -1,6 +1,6 @@
-import { DEFAULT_MAX_REQUEST_BODY_SIZE, isJsonContentType } from '@modelcontextprotocol/server';
+import { isJsonContentType } from '@modelcontextprotocol/server';
 import { createMcpHandler } from 'agents/mcp/server';
-import { Clock, Effect, Exit } from 'effect';
+import { Clock, Effect, Exit, Schema } from 'effect';
 import { version } from '../package.json';
 import { SITE_URL, TIERS, type Caller, type Env, type Tier } from './env';
 import { readUpTo, type BodyTooLarge, type BodyUnreadable } from './core/body';
@@ -98,47 +98,67 @@ const refusal = (decision: AuthDecision, headers: Record<string, string>, env: E
 };
 /** How long an admitted caller has to finish its upload before it gets 408. */
 const UPLOAD_DEADLINE_MS = 10_000;
+/** Single-message JSON POST body cap (64 KiB). */
+const MAX_REQUEST_BODY_SIZE = 64 * 1024;
+class BatchNotSupported extends Schema.TaggedError<BatchNotSupported>()('BatchNotSupported', {}) {}
+class DenyListUnavailable extends Schema.TaggedError<DenyListUnavailable>()('DenyListUnavailable', {}) {}
 const hasJsonBody = (request: Request) => request.method === 'POST' && isJsonContentType(request.headers.get('Content-Type'));
 /** A JSON POST's body, read to the end from a clone once the caller is admitted, within the upload deadline, along
- *  with the elapsed upload duration measured on the Effect clock. The handler still gets the original. The cap is
- *  the MCP SDK's own transport limit, which it also enforces; this keeps the guarantee if that default changes.
- *  Too large or unreadable is judged in meter. */
+ *  with the elapsed upload duration measured on the Effect clock. The handler still gets the original. Too large or
+ *  unreadable is judged in meter. */
 type Body = Exit.Exit<string, BodyTooLarge | BodyUnreadable>;
 type Upload = { body: Body; elapsedMs: number } | 'timed_out';
-const readBody = (request: Request): Effect.Effect<Upload> => Effect.gen(function* () {
-  if (!hasJsonBody(request)) return { body: Exit.succeed(''), elapsedMs: 0 };
-  const startedAt = yield* Clock.currentTimeMillis;
-  const body = yield* Effect.exit(Effect.suspend(() => readUpTo(request.clone().body, DEFAULT_MAX_REQUEST_BODY_SIZE)));
-  const finishedAt = yield* Clock.currentTimeMillis;
-  return { body, elapsedMs: Math.max(0, finishedAt - startedAt) };
-}).pipe(
-  Effect.timeoutOrElse({ duration: UPLOAD_DEADLINE_MS, orElse: () => Effect.succeed('timed_out' as const) }),
-);
-/** Spend this request's tool calls on the caller's daily quota. Gives a Response when the request must not go
- *  through, otherwise the time its lookups' not-found slots were reserved at, if any. Only tools/call
- *  requests spend, so initialise and tools/list never touch the counter, and neither does a body the
- *  transport will refuse as not JSON. */
-const meter = Effect.fn('meter')(function* (body: Body, env: Env, decision: AuthDecision, headers: Record<string, string>): Effect.fn.Return<Response | { usage: Usage; reservedAt?: number }> {
+const readBody = Effect.fn('readBody')(function* (request: Request): Effect.fn.Return<Upload> {
+  return yield* Effect.gen(function* () {
+    if (!hasJsonBody(request)) return { body: Exit.succeed(''), elapsedMs: 0 };
+    const startedAt = yield* Clock.currentTimeMillis;
+    const body = yield* Effect.exit(Effect.suspend(() => readUpTo(request.clone().body, MAX_REQUEST_BODY_SIZE)));
+    const finishedAt = yield* Clock.currentTimeMillis;
+    return { body, elapsedMs: Math.max(0, finishedAt - startedAt) };
+  }).pipe(
+    Effect.timeoutOrElse({ duration: UPLOAD_DEADLINE_MS, orElse: () => Effect.succeed('timed_out' as const) }),
+  );
+});
+/** Spend this request's tool calls or resource reads on the caller's daily quota. Gives a Response when the
+ *  request must not go through, otherwise the time its lookups' not-found slots were reserved at, if any.
+ *  JSON-RPC batch arrays are rejected with HTTP 400 before any quota reservation or upstream fetch. Only
+ *  tools/call and resources/read spend, so initialise, tools/list and resources/list never touch the counter,
+ *  and neither does a body the transport will refuse as not JSON. */
+const meter = Effect.fn('meter')(function* (
+  body: Body, env: Env, decision: AuthDecision, headers: Record<string, string>,
+): Effect.fn.Return<Response | { usage: Usage; reservedAt?: number }> {
   const { caller } = decision;
   const outcome = yield* Effect.gen(function* () {
     // A body too large to read cannot be counted, so it is refused rather than served uncounted.
     const calls = callsIn(yield* body);
-    // With the deny list unreadable, only a request that runs no tool goes on: any tool call, batched or not, is
-    // a 503, as it would be for any other storage failure.
-    if (decision.denyListUnchecked && calls.usage.toolCalls > 0) return null;
+    // Reject JSON-RPC batch arrays before any Durable Object quota reservation or deny-list check.
+    if (calls.batch) return yield* new BatchNotSupported({});
+    // With the deny list unreadable, only a request that runs no tool or resource read goes on: any
+    // tools/call or resources/read is a 503, as it would be for any other storage failure.
+    if (decision.denyListUnchecked && calls.usage.toolCalls > 0) return yield* new DenyListUnavailable({});
     return { calls, verdict: yield* enforceQuota(env, caller, calls.usage) };
   }).pipe(
-    Effect.catchTag('BodyTooLarge', () => Effect.succeed('too_large' as const)),
+    Effect.catchTags({
+      BodyTooLarge: () => Effect.succeed('too_large' as const),
+      BatchNotSupported: () => Effect.succeed('batch_not_supported' as const),
+      DenyListUnavailable: () => Effect.succeed(null),
+    }),
     Effect.catchCause(() => Effect.succeed(null)),
   );
   if (outcome === 'too_large') return apiError(413, 'payload_too_large', headers);
+  if (outcome === 'batch_not_supported') {
+    return Response.json(
+      { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Batch requests are not supported.' } },
+      { status: 400, headers },
+    );
+  }
   if (!outcome) return apiError(503, 'service_unavailable', headers);
   const { calls, verdict } = outcome;
   if (verdict.ok) return { usage: calls.usage, reservedAt: verdict.reservedAt };
   // A JSON-RPC error, so an MCP client shows the message; HTTP 429 and Retry-After stay for everything else.
   const error = (id: RpcId | null) => ({ jsonrpc: '2.0', id, error: { code: -32000, message: REFUSALS[verdict.quota].message,
     data: { error: 'quota_exceeded', quota: verdict.quota, retry_after: verdict.retryAfter, contact: REFUSALS[verdict.quota].contact } } });
-  return Response.json(calls.batch ? calls.ids.map(error) : error(calls.ids[0] ?? null),
+  return Response.json(error(calls.ids[0] ?? null),
     { status: 429, headers: { ...headers, 'Retry-After': String(verdict.retryAfter) } });
 });
 /** Run an admitted, metered request through the MCP handler. */
@@ -158,14 +178,15 @@ const serve = async (request: Request, env: Env, ctx: ExecutionContext, admitted
       return Effect.sync(() => ctx.waitUntil(Effect.runPromise(settleLookup(env, caller, missed, reserved, owed ? refund : undefined))));
     } }), {
     route: new URL(request.url).pathname, corsOptions: false,
+    maxRequestBodySize: MAX_REQUEST_BODY_SIZE,
     // This public, cookie-free API accepts every valid HTTP(S) browser origin.
     allowedOriginHostnames: origin ? [origin.hostname] : [],
     allowedHostnames: [new URL(env.PUBLIC_ORIGIN).hostname, 'localhost', '127.0.0.1', '[::1]'],
   });
   try {
     const response = await handler(request, env, ctx);
-    // The transport validates the whole request (headers, every message in a batch) before it dispatches
-    // anything, and answers a refusal with a 4xx. A refused request ran no tool, so its charge comes back.
+    // The transport validates the request (headers and JSON-RPC message) before it dispatches anything,
+    // and answers a refusal with a 4xx. A refused request ran no tool, so its charge comes back.
     if (response.status >= 400 && response.status < 500 && dispatched === 0 && usage.toolCalls > 0) {
       ctx.waitUntil(Effect.runPromise(refundQuota(env, caller, usage, reservedAt)));
     }
