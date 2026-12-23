@@ -220,7 +220,7 @@ const mcpEndpoint = async (request: Request, env: Env, ctx: ExecutionContext, si
   };
   // Admission comes from the headers alone (minute rate, deny list, credential), so a caller refused for any of
   // them never has a byte of its upload read.
-  const admitted = await decide(connectors => authorise(request, env, connectors));
+  const admitted = await decide(connectors => authorise(request, env, connectors, waitUntil));
   if (!admitted) return unavailable();
   const refused = turnedAway(admitted);
   if (refused) return refused;
@@ -230,7 +230,7 @@ const mcpEndpoint = async (request: Request, env: Env, ctx: ExecutionContext, si
   if (body === 'timed_out') return apiError(408, 'request_timeout', headers);
   // The credential again once the upload is in, so a grant withdrawn or a key revoked while it arrived stops the
   // request before any tool runs. A request with no body had nothing to wait for.
-  const decision = hasJsonBody(request) ? await decide(connectors => recheck(request, env, connectors, admitted)) : admitted;
+  const decision = hasJsonBody(request) ? await decide(connectors => recheck(request, env, connectors, admitted, waitUntil)) : admitted;
   if (!decision) return unavailable();
   const refusedAfterUpload = turnedAway(decision);
   if (refusedAfterUpload) return refusedAfterUpload;
