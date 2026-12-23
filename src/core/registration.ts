@@ -3,7 +3,7 @@ import { SITE_URL, TIERS, type Env } from '../env';
 import { escapeHtml } from '../html';
 import { readUpTo } from './body';
 import { anonymousBucket } from './ip';
-import { checkIpDenied, generateKey, hashKey, storage, writeKey, type KeyRecord } from './keys';
+import { checkIpDenied, generateKey, hashKey, storage, writeKey, type CorruptRecord, type KeyRecord, type StorageError } from './keys';
 import { QuotaUnavailable } from './limits';
 import type { RegistrationVerdict } from './quota';
 
@@ -131,10 +131,12 @@ export const register = Effect.fn('register')(function* (request: Request, env: 
 
 export const registerSafely = Effect.fn('registerSafely')(function* (request: Request, env: Env) {
   return yield* register(request, env).pipe(
-    Effect.catch(error => {
+    Effect.catch((error: RegistrationError | QuotaUnavailable | CorruptRecord | StorageError) => {
       if (error._tag === 'RegistrationError') return Effect.succeed({ status: error.status, sent: false, message: error.message });
-      console.error('register_failed', error._tag);
-      if (error._tag === 'QuotaUnavailable') return Effect.succeed({ status: 503, sent: false, message: UNAVAILABLE });
+      console.error('register_failed', error._tag, error._tag === 'CorruptRecord' ? error.key : '');
+      if (error._tag === 'CorruptRecord' || error._tag === 'QuotaUnavailable') {
+        return Effect.succeed({ status: 503, sent: false, message: UNAVAILABLE });
+      }
       return Effect.succeed({ status: 500, sent: false, message: SEND_FAILED });
     }),
     Effect.catchCause(() => Effect.succeed({ status: 500, sent: false, message: SEND_FAILED })),
