@@ -80,7 +80,9 @@ describe('registration', () => {
   it('allows five registrations per IP then returns 429 without sending a sixth email', async () => {
     const { env } = mockEnv(); const fetch = vi.fn(async () => Response.json({ id: 'email-id' })); vi.stubGlobal('fetch', fetch);
     for (let i = 0; i < 5; i++) expect((await worker.fetch(registrationRequest({ email: `person-${i}@example.test` }), env, createExecutionContext())).status).toBe(200);
-    expect((await worker.fetch(registrationRequest({ email: 'person-5@example.test' }), env, createExecutionContext())).status).toBe(429);
+    const excess = await worker.fetch(registrationRequest({ email: 'person-5@example.test' }), env, createExecutionContext());
+    expect(excess.status).toBe(429);
+    expect(await excess.text()).toContain('check your inbox for a key we have already sent');
     expect(fetch).toHaveBeenCalledTimes(5);
   });
   it('counts registrations per IPv6 /64, so rotating addresses inside one network buys nothing', async () => {
@@ -121,11 +123,23 @@ describe('registration', () => {
     for (let i = 1; i <= 3; i++) {
       expect((await worker.fetch(from(`192.0.2.${i}`), env, createExecutionContext())).status).toBe(200);
     }
-    expect((await worker.fetch(from('192.0.2.4'), env, createExecutionContext())).status).toBe(429);
+    const emailExcess = await worker.fetch(from('192.0.2.4'), env, createExecutionContext());
+    expect(emailExcess.status).toBe(429);
+    const emailBody = await emailExcess.text();
+    expect(emailBody).toContain('check your inbox for a key we have already sent');
     expect(fetch).toHaveBeenCalledTimes(3);
+
+    const { env: ipEnv } = mockEnv();
+    for (let i = 0; i < 5; i++) {
+      expect((await worker.fetch(registrationRequest({ email: `ip-person-${i}@example.test` }), ipEnv, createExecutionContext())).status).toBe(200);
+    }
+    const ipExcess = await worker.fetch(registrationRequest({ email: 'ip-person-5@example.test' }), ipEnv, createExecutionContext());
+    expect(ipExcess.status).toBe(429);
+    expect(await ipExcess.text()).toBe(emailBody);
   });
   it.each([
     ['cross-origin Origin', { Origin: 'https://evil.example' }],
+    ['plain HTTP Origin', { Origin: 'http://mcp.comparethecloud.net' }],
     ['null Origin', { Origin: 'null' }],
     ['cross-site Sec-Fetch-Site without Origin', { 'Sec-Fetch-Site': 'cross-site' }],
     ['same-origin Origin with cross-site Sec-Fetch-Site', { Origin: 'https://mcp.comparethecloud.net', 'Sec-Fetch-Site': 'cross-site' }],

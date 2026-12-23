@@ -19,7 +19,7 @@ export class RegistrationError extends Schema.TaggedError<RegistrationError>()('
 const SEND_FAILED = 'Could not send, try again later.';
 const UNAVAILABLE = 'Registration is temporarily unavailable, try again later.';
 const CROSS_ORIGIN = 'Cross-origin registration requests are not allowed.';
-const TOO_MANY = 'Too many registrations. Please try again in an hour.';
+const TOO_MANY = 'Too many registrations. Please check your inbox for a key we have already sent, or try again in an hour.';
 const MAX_FORM_BYTES = 16_384;
 const REGISTRATION_WINDOW_MS = 3_600_000;
 const REGISTRATION_IP_LIMIT = 5;

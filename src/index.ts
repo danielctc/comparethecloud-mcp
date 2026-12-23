@@ -238,16 +238,26 @@ const mcpEndpoint = async (request: Request, env: Env, ctx: ExecutionContext, si
   if (metered instanceof Response) return metered;
   return serve(request, env, ctx, { origin, caller, headers, ...metered });
 };
+const httpsRedirect = (url: URL, env: Env): Response | null => {
+  if (url.protocol !== 'http:' || ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) return null;
+  const target = new URL(`${url.pathname}${url.search}`, env.PUBLIC_ORIGIN);
+  target.protocol = 'https:';
+  return Response.redirect(target.toString(), 301);
+};
 const route = async (request: Request, env: Env, ctx: ExecutionContext): Promise<Response> => {
-  const path = new URL(request.url).pathname;
+  const url = new URL(request.url);
+  const path = url.pathname;
   // /auth/mcp exists only with OAuth on; otherwise it is the plain 404 it is today.
   if (path === '/mcp' || (path === RESOURCE_PATH && oauthEnabled(env))) return mcpEndpoint(request, env, ctx, path === RESOURCE_PATH);
   if (path === '/health' && request.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors });
   if (path === '/health' && request.method === 'GET') {
     return Response.json({ ok: true, version, upstream: env.SITE_ORIGIN }, { headers: cors });
   }
-  if (path === '/' && request.method === 'GET') return html(landing(env.PUBLIC_ORIGIN, oauthEnabled(env)));
-  if (path === '/register' && request.method === 'GET') return html(registrationForm());
+  if ((path === '/' || path === '/register') && request.method === 'GET') {
+    const redirect = httpsRedirect(url, env);
+    if (redirect) return redirect;
+    return path === '/' ? html(landing(env.PUBLIC_ORIGIN, oauthEnabled(env))) : html(registrationForm());
+  }
   if (path === '/register' && request.method === 'POST') {
     const outcome = await Effect.runPromise(registerSafely(request, env));
     if (outcome.sent) return html(registrationSuccess());

@@ -206,3 +206,10 @@ it('aliases GET /logo.png to /logo-512.png when fetching static assets', async (
   const forwarded = vi.mocked(env.ASSETS.fetch).mock.calls[0]![0] as Request;
   expect(new URL(forwarded.url).pathname).toBe('/logo-512.png');
 });
+
+it.each(['/', '/register'])('redirects plain HTTP GET %s to HTTPS', async path => {
+  const { env } = mockEnv();
+  const response = await worker.fetch(new Request(`http://mcp.comparethecloud.net${path}`), env, createExecutionContext());
+  expect(response.status).toBe(301);
+  expect(response.headers.get('Location')).toBe(`https://mcp.comparethecloud.net${path}`);
+});
