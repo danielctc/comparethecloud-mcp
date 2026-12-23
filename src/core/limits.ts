@@ -48,10 +48,10 @@ export interface Usage { toolCalls: number; providerProfiles: number; contentRea
 const parseJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
 export type RpcId = string | number;
 export interface Refund { providerProfiles: number; contentReads: number }
-/** What one JSON-RPC body would spend, and the ids a refusal must answer. Every `tools/call` request counts,
- *  batched or not, whatever its params. A body that is not JSON, a notification and a message that is not
- *  JSON-RPC 2.0 spend nothing: the MCP transport runs no tool for any of them, so charging would only punish
- *  a broken client. The test is the SDK's own `isJSONRPCRequest`, so the two cannot disagree. */
+/** What one JSON-RPC body would spend, and the ids a refusal must answer. Every `tools/call` and
+ *  `resources/read` request counts, whatever its params. A body that is not JSON, a notification and a message
+ *  that is not JSON-RPC 2.0 spend nothing: the MCP transport runs no tool for any of them, so charging would
+ *  only punish a broken client. The test is the SDK's own `isJSONRPCRequest`, so the two cannot disagree. */
 export const callsIn = (body: string): { usage: Usage; ids: RpcId[]; batch: boolean } => {
   const usage: Usage = { toolCalls: 0, providerProfiles: 0, contentReads: 0, lookups: 0 };
   const ids: RpcId[] = [];
@@ -59,6 +59,10 @@ export const callsIn = (body: string): { usage: Usage; ids: RpcId[]; batch: bool
   for (const message of Array.isArray(parsed) ? parsed : [parsed]) {
     if (!isJSONRPCRequest(message)) continue;
     ids.push(message.id);
+    if (message.method === 'resources/read') {
+      usage.toolCalls += 1;
+      continue;
+    }
     if (message.method !== 'tools/call') continue;
     usage.toolCalls += 1;
     const params = Predicate.isObject(message.params) ? message.params : {};

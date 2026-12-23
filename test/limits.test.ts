@@ -87,12 +87,6 @@ it('blocks an identity for an hour after 30 not-found lookups', async () => {
   expect(await refusalOf(refused)).toMatchObject({ quota: 'not_found_block', contact: CONTACT_URL });
 });
 
-it('counts every tools/call in a JSON-RPC batch', async () => {
-  const { send, quota } = setup();
-  await send(post([message('get_provider', { slug: 'example' }, 1), message('get_provider', { slug: 'example' }, 2)]));
-  expect(quota.objects.get('ip:192.0.2.20')!.storage.data.get('state')).toMatchObject({ toolCalls: 2, providerProfiles: 2 });
-});
-
 it('keeps initialise and tools/list off the quota counter', async () => {
   const { send, quota } = setup();
   await send(post({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }));
@@ -159,7 +153,7 @@ it('serves anonymous tools/list unchanged when the deny list cannot be read, sin
 
 it.each([
   ['a tool call', message('search_providers', { q: 'cloud' })],
-  ['a batch containing a tool call', [{ jsonrpc: '2.0', id: 1, method: 'ping', params: {} }, message('search_providers', { q: 'cloud' }, 2)]],
+  ['a resources/read call', { jsonrpc: '2.0', id: 1, method: 'resources/read', params: { uri: 'ctc://llms.txt' } }],
 ])('still refuses %s with 503 when the deny list cannot be read', async (_name, body) => {
   const { get, send, quota } = setup(); get.mockRejectedValue(new Error('private storage diagnostic')); upstream.mockClear();
   const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
@@ -192,15 +186,6 @@ it('never serves a tools/call whose body is too large to count', async () => {
   expect(upstream).not.toHaveBeenCalled(); expect(response.status).toBe(413);
 }, 30_000);
 
-it('refuses a batch of lookups that would cross the not-found limit before any reaches upstream', async () => {
-  const { send } = setup(); upstream.mockClear();
-  const batch = Array.from({ length: 31 }, (_, i) => message('get_content', { type: 'article', slug: 'missing' }, i + 1));
-  const refused = await send(post(batch));
-  expect(refused.status).toBe(429); expect(refused.headers.get('Retry-After')).toMatch(/^\d+$/);
-  expect(await refusalOf(refused)).toMatchObject({ quota: 'lookup_slots', retry_after: 60, contact: CONTACT_URL, id: 1, batch: 31 });
-  expect(upstream).not.toHaveBeenCalled();
-});
-
 it('lets at most 30 concurrent not-found lookups reach upstream, then blocks', async () => {
   const { send } = setup(); upstream.mockClear();
   const responses = await Promise.all(Array.from({ length: 40 }, () => send(post(message('get_content', { type: 'article', slug: 'missing' })))));
@@ -227,17 +212,6 @@ it.each([
   const { send, quota } = setup(); upstream.mockClear();
   const response = await send(post(body, headers));
   expect(response.status).not.toBe(429); expect(quota.getByName).not.toHaveBeenCalled(); expect(upstream).not.toHaveBeenCalled();
-});
-
-it.each([
-  ['a batch with a message that is not JSON-RPC 2.0', [message('get_provider', { slug: 'example' }), { jsonrpc: '1.0', id: 2, method: 'ping' }]],
-  ['a batch mixing initialize with a tool call', [{ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 't', version: '1' } } }, message('get_provider', { slug: 'example' }, 2)]],
-])('refunds %s that the transport refuses without running anything', async (_name, body) => {
-  const { send, quota } = setup(); upstream.mockClear();
-  const response = await send(post(body));
-  expect(response.status).toBeGreaterThanOrEqual(400); expect(response.status).toBeLessThan(500);
-  expect(upstream).not.toHaveBeenCalled();
-  expect(quota.objects.get('ip:192.0.2.20')?.storage.data.get('state') ?? {}).toMatchObject({ toolCalls: 0, providerProfiles: 0, pending: [] });
 });
 
 it('refunds a call the transport refuses for a bad Accept header', async () => {
@@ -361,4 +335,89 @@ it('decodes empty, single-chunk and multi-chunk UTF-8 streams in readUpTo', asyn
   // Exceeding the byte cap fails with BodyTooLarge.
   const failed = await Effect.runPromise(Effect.flip(readUpTo(streamOf([utf8.encode('12345'), utf8.encode('6')]), 5)));
   expect(failed._tag).toBe('BodyTooLarge');
+});
+
+it.each([
+  ['a multi-call batch', [message('get_provider', { slug: 'example' }, 1), message('get_provider', { slug: 'example' }, 2)]],
+  ['a single-item batch', [message('search_providers', { q: 'cloud' }, 1)]],
+  ['an empty batch', []],
+  ['a batch of resources/read calls', [{ jsonrpc: '2.0', id: 1, method: 'resources/read', params: { uri: 'ctc://llms.txt' } }]],
+])('rejects %s with HTTP 400 and JSON-RPC -32600 without touching QUOTA or upstream', async (_label, body) => {
+  const { send, quota } = setup(); upstream.mockClear();
+  const response = await send(post(body));
+  expect(response.status).toBe(400);
+  expect(response.headers.get('X-CTC-Tier')).toBe('anonymous');
+  expect(response.headers.get('Access-Control-Allow-Origin')).toBe('*');
+  expect(await response.json()).toEqual({
+    jsonrpc: '2.0',
+    id: null,
+    error: { code: -32600, message: 'Batch requests are not supported.' },
+  });
+  expect(quota.getByName).not.toHaveBeenCalled();
+  expect(upstream).not.toHaveBeenCalled();
+});
+
+it('rejects a JSON-RPC batch posted to /auth/mcp with HTTP 400, -32600 and sign-in headers', async () => {
+  const { env, values, send, quota } = setup(); upstream.mockClear();
+  env.OAUTH_ENABLED = 'true';
+  const hash = await Effect.runPromise(hashKey(key));
+  values.set(`key:${hash}`, JSON.stringify(record));
+  const response = await send(new Request(`${origin}/auth/mcp`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream',
+      'Mcp-Protocol-Version': '2025-11-25',
+      Host: 'mcp.comparethecloud.net',
+      'CF-Connecting-IP': '192.0.2.20',
+      Authorization: `Bearer ${key}`,
+    },
+    body: JSON.stringify([message('search_providers', { q: 'cloud' }, 1)]),
+  }));
+  expect(response.status).toBe(400);
+  expect(response.headers.get('X-CTC-Tier')).toBe('registered');
+  expect(response.headers.get('Access-Control-Expose-Headers')).toContain('WWW-Authenticate');
+  expect(await response.json()).toEqual({
+    jsonrpc: '2.0',
+    id: null,
+    error: { code: -32600, message: 'Batch requests are not supported.' },
+  });
+  expect(quota.getByName).not.toHaveBeenCalled();
+  expect(upstream).not.toHaveBeenCalled();
+});
+
+it('rejects a JSON POST body larger than 64 KiB with HTTP 413 payload_too_large before quota or upstream', async () => {
+  const { send, quota } = setup(); upstream.mockClear();
+  // 34,000 two-byte characters is ~68 KiB in UTF-8 bytes, exceeding the 64 KiB cap.
+  const oversized = message('search_providers', { q: 'cloud', padding: 'é'.repeat(34_000) });
+  const response = await send(post(oversized));
+  expect(response.status).toBe(413);
+  expect(await response.json()).toEqual({ error: 'payload_too_large' });
+  expect(response.headers.get('X-CTC-Tier')).toBe('anonymous');
+  expect(quota.getByName).not.toHaveBeenCalled();
+  expect(upstream).not.toHaveBeenCalled();
+});
+
+it('meters resources/read towards daily toolCalls quota and refuses with 429 when exhausted', async () => {
+  const { send, quota } = setup();
+  const readResource = () => post({ jsonrpc: '2.0', id: 1, method: 'resources/read', params: { uri: 'ctc://llms.txt' } });
+  const first = await send(readResource());
+  expect(first.status).toBe(200);
+  const { storage } = quota.objects.get('ip:192.0.2.20')!;
+  expect(storage.data.get('state')).toMatchObject({ toolCalls: 1, providerProfiles: 0, contentReads: 0 });
+  storage.data.set('state', { ...storage.data.get('state') as object, toolCalls: 2_000 });
+  const refused = await send(readResource());
+  expect(refused.status).toBe(429);
+  expect(await refusalOf(refused)).toMatchObject({ error: 'quota_exceeded', quota: 'tool_calls', contact: CONTACT_URL });
+});
+
+it('fails closed with 503 for resources/read when the KV deny list is unavailable', async () => {
+  const { get, send, quota } = setup(); get.mockRejectedValue(new Error('private storage diagnostic')); upstream.mockClear();
+  const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+  const response = await send(post({ jsonrpc: '2.0', id: 1, method: 'resources/read', params: { uri: 'ctc://llms.txt' } }));
+  expect(response.status).toBe(503);
+  expect(await response.json()).toEqual({ error: 'service_unavailable' });
+  expect(quota.getByName).not.toHaveBeenCalled();
+  expect(upstream).not.toHaveBeenCalled();
+  expect(error).toHaveBeenCalledWith('deny_list_unavailable');
 });
