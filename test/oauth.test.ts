@@ -1,7 +1,8 @@
+import { Effect } from 'effect';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import worker from '../src/index';
 import { resetLegacyKeyCache } from '../src/core/keys';
-import { resetOAuthCaches } from '../src/core/oauth';
+import { identifyBearer, resetOAuthCaches } from '../src/core/oauth';
 import { CLIENT, dashboardKey, ISSUER, RESOURCE, routeFetch, testAuthServer, USERINFO, type Introspected, type TestAuthServer } from './auth-server';
 import { createExecutionContext, mockEnv } from './helpers';
 
@@ -31,11 +32,17 @@ const headersFor = (token?: string) => {
   if (token !== undefined) headers.set('Authorization', `Bearer ${token}`);
   return headers;
 };
-const call = (env: ReturnType<typeof mockEnv>['env'], path: string, init: { token?: string; body?: string; method?: string } = {}) => {
+const call = (env: ReturnType<typeof mockEnv>['env'], path: string, init: { token?: string; body?: string; method?: string; ctx?: ExecutionContext } = {}) => {
   const method = init.method ?? 'POST';
   const headers = headersFor(init.token);
   const body = method === 'GET' || method === 'OPTIONS' ? null : init.body ?? initialise;
-  return worker.fetch(new Request(`${origin}${path}`, { method, headers, body }), env, createExecutionContext());
+  return worker.fetch(new Request(`${origin}${path}`, { method, headers, body }), env, init.ctx ?? createExecutionContext());
+};
+const trackWaitUntil = () => {
+  const pending: Promise<unknown>[] = [];
+  const ctx = createExecutionContext();
+  vi.mocked(ctx.waitUntil).mockImplementation(promise => { pending.push(promise); });
+  return { ctx, pending, drain: () => Promise.all(pending.splice(0)) };
 };
 const rlKeys = (env: ReturnType<typeof mockEnv>['env']) => vi.mocked(env.RL_KEY.limit).mock.calls.map(([options]) => options.key);
 const authCalls = () => server.handle.mock.calls.length;
@@ -345,10 +352,127 @@ describe('JWKS after a failed fetch', () => {
     vi.setSystemTime(new Date('2026-11-13T12:11:30Z'));
     expect((await call(env, '/auth/mcp', { token: await server.forge({}, 'unknown') })).status).toBe(503);
     expect(server.jwksFetches).toBe(2);
-    // Once the backoff ends: the scheduled refresh, then the unknown kid's own refetch.
+    // Once the backoff ends: the request starts the background refresh and awaits that same refresh on the unknown
+    // kid, settling 401 without a redundant second fetch.
     server.jwksDown = false; vi.setSystemTime(new Date('2026-11-13T12:12:01Z'));
     expect((await call(env, '/auth/mcp', { token: await server.forge({}, 'unknown') })).status).toBe(401);
-    expect(server.jwksFetches).toBe(4);
+    expect(server.jwksFetches).toBe(3);
+  });
+});
+
+describe('JWKS background refresh', () => {
+  it('returns cached keys immediately on an expired warm cache and refreshes via waitUntil', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(new Date('2026-11-13T12:00:00Z'));
+    const { env } = setup();
+    const initialToken = await server.mint();
+    const cold = trackWaitUntil();
+    expect((await call(env, '/auth/mcp', { token: initialToken, ctx: cold.ctx })).status).toBe(200);
+    expect(cold.pending).toHaveLength(0);
+    expect(server.jwksFetches).toBe(1);
+
+    await server.rotate();
+    const rotatedToken = await server.mint({ sub: 'user_rotated' });
+    vi.setSystemTime(new Date('2026-11-13T12:11:00Z'));
+
+    const release = server.holdJwks();
+    const warm = trackWaitUntil();
+    // Completes immediately on cached keys while the background JWKS fetch is still held.
+    const response = await call(env, '/auth/mcp', { token: initialToken, ctx: warm.ctx });
+    expect(response.status).toBe(200);
+    expect(warm.pending).toHaveLength(1);
+    expect(server.jwksFetches).toBe(2);
+
+    release();
+    await warm.drain();
+
+    // The background refresh populated the rotated key, so no extra fetch is needed.
+    expect((await call(env, '/auth/mcp', { token: rotatedToken })).status).toBe(200);
+    expect(server.jwksFetches).toBe(2);
+  });
+
+  it('deduplicates concurrent requests on an expired warm cache to one waitUntil refresh', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(new Date('2026-11-13T12:00:00Z'));
+    const { env } = setup();
+    expect((await call(env, '/auth/mcp', { token: await server.mint() })).status).toBe(200);
+    vi.setSystemTime(new Date('2026-11-13T12:11:00Z'));
+
+    const tokens = await Promise.all(Array.from({ length: 10 }, (_, i) => server.mint({ sub: `user_${i}` })));
+    const release = server.holdJwks();
+    const tracked = trackWaitUntil();
+    // Every request finishes on cached keys while the single background fetch is still held.
+    const responses = await Promise.all(tokens.map(token => call(env, '/auth/mcp', { token, ctx: tracked.ctx })));
+    expect(responses.map(r => r.status)).toEqual(Array(10).fill(200));
+    expect(tracked.pending).toHaveLength(1);
+    expect(server.jwksFetches).toBe(2);
+
+    release();
+    await tracked.drain();
+  });
+
+  it('keeps cached keys and enforces 60-second backoff when a background refresh fails', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(new Date('2026-11-13T12:00:00Z'));
+    const { env } = setup();
+    const token = await server.mint();
+    expect((await call(env, '/auth/mcp', { token })).status).toBe(200);
+
+    server.jwksDown = true;
+    vi.setSystemTime(new Date('2026-11-13T12:11:00Z'));
+    const failed = trackWaitUntil();
+    expect((await call(env, '/auth/mcp', { token, ctx: failed.ctx })).status).toBe(200);
+    expect(failed.pending).toHaveLength(1);
+    await failed.drain();
+    expect(server.jwksFetches).toBe(2);
+
+    // Inside the 60-second backoff, no new background refresh is started.
+    vi.setSystemTime(new Date('2026-11-13T12:11:30Z'));
+    const duringBackoff = trackWaitUntil();
+    expect((await call(env, '/auth/mcp', { token, ctx: duringBackoff.ctx })).status).toBe(200);
+    expect(duringBackoff.pending).toHaveLength(0);
+    expect(server.jwksFetches).toBe(2);
+
+    // After the 60-second backoff, a fresh background refresh runs and updates the cache.
+    server.jwksDown = false;
+    await server.rotate();
+    const rotatedToken = await server.mint({ sub: 'user_after_recovery' });
+    vi.setSystemTime(new Date('2026-11-13T12:12:01Z'));
+    const recovered = trackWaitUntil();
+    expect((await call(env, '/auth/mcp', { token, ctx: recovered.ctx })).status).toBe(200);
+    expect(recovered.pending).toHaveLength(1);
+    await recovered.drain();
+    expect(server.jwksFetches).toBe(3);
+    expect((await call(env, '/auth/mcp', { token: rotatedToken })).status).toBe(200);
+    expect(server.jwksFetches).toBe(3);
+  });
+
+  it('awaits the same request refresh on an unknown kid when the cache falls due, accepting a rotated key', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(new Date('2026-11-13T12:00:00Z'));
+    const { env } = setup();
+    expect((await call(env, '/auth/mcp', { token: await server.mint() })).status).toBe(200);
+
+    await server.rotate(true);
+    const rotatedToken = await server.mint({ sub: 'user_rotated' });
+    vi.setSystemTime(new Date('2026-11-13T12:11:00Z'));
+
+    const tracked = trackWaitUntil();
+    expect((await call(env, '/auth/mcp', { token: rotatedToken, ctx: tracked.ctx })).status).toBe(200);
+    expect(tracked.pending).toHaveLength(1);
+    expect(server.jwksFetches).toBe(2);
+  });
+
+  it('falls back to synchronous refresh when waitUntil is omitted', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(new Date('2026-11-13T12:00:00Z'));
+    const { env } = setup();
+    const meters = { address: Effect.succeed(true), user: () => Effect.succeed(true) };
+    const first = await Effect.runPromise(identifyBearer(env, `Bearer ${await server.mint()}`, meters));
+    expect(first).toEqual({ kind: 'user', sub: 'user_123' });
+    expect(server.jwksFetches).toBe(1);
+
+    await server.rotate(true);
+    vi.setSystemTime(new Date('2026-11-13T12:11:00Z'));
+    // Without waitUntil, the expired cache refreshes synchronously before verifying the rotated token.
+    const second = await Effect.runPromise(identifyBearer(env, `Bearer ${await server.mint({ sub: 'user_sync' })}`, meters));
+    expect(second).toEqual({ kind: 'user', sub: 'user_sync' });
+    expect(server.jwksFetches).toBe(2);
   });
 });
 
