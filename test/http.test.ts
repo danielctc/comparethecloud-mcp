@@ -208,7 +208,7 @@ it.each([
   expect(script.toLowerCase()).not.toContain('immediately');
   expect(script).toContain(`deny:k:${emailHash}`);
   expect(script).toContain(`wrangler kv key delete 'deny:k:${emailHash}' --binding MCP_KEYS --remote`);
-  expect(script).toMatch(/missing from the list.*same moment.*will work again/i);
+  expect(script).toMatch(/missing from the list.*within about a minute.*will work again/i);
   const shBody = script.match(/sh <<'EOF'\n([\s\S]*?)\nEOF/)?.[1] ?? '';
   const wranglerLines = shBody.split('\n').filter(line => line.includes('npx wrangler '));
   expect(wranglerLines).toHaveLength(4);

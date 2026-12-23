@@ -31,6 +31,6 @@ printf '%s\\n' "$ctc_key_hashes" | {
   exit "$ctc_revoke_failed"
 } || exit 1
 EOF
-# To allow the legitimate owner to use a replacement key later, remove the email bucket deny entry once all compromised keys are revoked.
-# Warning: any key missing from the list (for example older keys or keys issued at the same moment) will work again once the ban is lifted.
+# To allow the legitimate owner to use a replacement key later, before they register again, remove the email bucket deny entry once all compromised keys are revoked.
+# Warning: any key missing from the list (for example older keys or keys issued within about a minute of each other) will work again once the ban is lifted.
 # npx wrangler kv key delete ${quote(denyKey)} --binding MCP_KEYS --remote`);
