@@ -130,11 +130,11 @@ The server reads public endpoints on `www.comparethecloud.net`; it has no databa
 
 Anonymous callers receive 60 requests per minute per IPv4 address or IPv6 /64. [Register for a free key](https://mcp.comparethecloud.net/register) for 600 requests per minute per key, then send `Authorization: Bearer <key>`. An invalid or revoked key returns HTTP 401; a rate-limited request returns HTTP 429 with `Retry-After: 60`. Responses include `X-CTC-Tier` and `X-RateLimit-Policy`.
 
-Tool calls also have daily limits, reset at midnight UTC:
+Tool calls and resource reads also have daily limits, reset at midnight UTC:
 
 | Limit | Anonymous | With a key |
 |---|---|---|
-| Tool calls per day | 2,000 | 10,000 |
+| Tool calls per day (including `resources/read`) | 2,000 | 10,000 |
 | Provider profiles per day (`get_provider`, `fetch` of a `provider:` id) | 30 | 150 |
 | Full content reads per day (`get_content`, `fetch` of an article, news or opinion id) | 300 | 2,000 |
 | Lookups of unpublished listings or content per hour | 30, then tool calls pause for an hour | the same |
@@ -211,7 +211,7 @@ To revoke a key, print a reviewable set of shell commands:
 node scripts/revoke-key.mjs person@example.com
 ```
 
-This script does not make network calls. The printed commands use remote Wrangler KV to find `email:<lowercase-email>`, retrieve `key:<hash>`, preserve the original registration details and set `status` to `revoked`. Review and run them in your authorised deployment environment. They retain both records and never need the plain key. KV revocations can take time to propagate.
+This script does not make network calls. The printed commands run in a `sh` subshell and use remote Wrangler KV to write `deny:k:<sha256(email)>` first (blocking active, cached and historical orphaned keys even if a record is missing or unreadable), then read every hash recorded at `email:<lowercase-email>` (supporting both legacy single-hash values and JSON hash arrays), retrieve each `key:<hash>`, preserve the original registration details and set `status` to `revoked`. Review and run them in your authorised deployment environment. They retain all key records and never need the plain key. The output also includes the command to remove `deny:k:<sha256(email)>` if the legitimate owner later needs a replacement key (note that any key missing from the list, including older keys or keys issued within about a minute of each other, will work again once the ban is lifted). Lift the ban before asking the owner to register again: a key issued while it stands is emailed but refused. KV bans and revocations can take a minute or so to spread.
 
 If email delivery fails, the newly issued record is revoked and the user sees an error page without the key. If the KV service itself fails, inspect the affected email mapping and key record before asking the user to retry; a failed cleanup cannot be guaranteed during a storage outage.
 
