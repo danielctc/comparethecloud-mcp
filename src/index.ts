@@ -225,7 +225,7 @@ export const mcpEndpoint = Effect.fn('mcpEndpoint')(function* (request: Request,
   };
   // Admission comes from the headers alone (minute rate, deny list, credential), so a caller refused for any of
   // them never has a byte of its upload read.
-  const admitted = yield* runAuth(connectorRanges(env, waitUntil).pipe(Effect.flatMap(connectors => authorise(request, env, connectors))));
+  const admitted = yield* runAuth(connectorRanges(env, waitUntil).pipe(Effect.flatMap(connectors => authorise(request, env, connectors, waitUntil))));
   if (!admitted) return unavailable();
   const refused = turnedAway(admitted);
   if (refused) return refused;
@@ -237,7 +237,7 @@ export const mcpEndpoint = Effect.fn('mcpEndpoint')(function* (request: Request,
   // grant withdrawn or a key revoked during a slow upload stops the request before any tool runs while fast
   // uploads, anonymous callers and bodyless requests skip duplicate lookups.
   const needsRecheck = hasJsonBody(request) && request.headers.get('Authorization') !== null && upload.elapsedMs >= recheckThreshold(env);
-  const decision = needsRecheck ? yield* runAuth(recheck(request, env, admitted)) : admitted;
+  const decision = needsRecheck ? yield* runAuth(recheck(request, env, admitted, waitUntil)) : admitted;
   if (!decision) return unavailable();
   const refusedAfterUpload = turnedAway(decision);
   if (refusedAfterUpload) return refusedAfterUpload;
