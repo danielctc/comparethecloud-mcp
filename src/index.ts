@@ -1,6 +1,6 @@
-import { DEFAULT_MAX_REQUEST_BODY_SIZE, isJsonContentType } from '@modelcontextprotocol/server';
+import { isJsonContentType } from '@modelcontextprotocol/server';
 import { createMcpHandler } from 'agents/mcp/server';
-import { Effect, type Exit } from 'effect';
+import { Effect, Schema, type Exit } from 'effect';
 import { version } from '../package.json';
 import { SITE_URL, TIERS, type Caller, type Env, type Tier } from './env';
 import { readUpTo, type BodyTooLarge, type BodyUnreadable } from './core/body';
@@ -10,7 +10,7 @@ import { authorise, recheck, type AuthDecision } from './core/keys';
 import { callsIn, CONTACT_URL, enforceQuota, refundQuota, REFUSALS, settleLookup, type RpcId, type Usage } from './core/limits';
 import { METADATA_PATH, metadataUrl, oauthEnabled, protectedResourceMetadata, REQUIRED_SCOPE, RESOURCE_PATH } from './core/oauth';
 import { registerSafely } from './core/registration';
-import { landing, registrationFailure, registrationForm, registrationSuccess } from './html';
+import { landing, PAGE_STYLE_CSP_HASH, registrationFailure, registrationForm, registrationSuccess } from './html';
 import { createServer } from './mcp';
 
 export { QuotaCounter } from './core/quota';
@@ -21,15 +21,21 @@ const cors = {
   'Access-Control-Allow-Headers': 'Content-Type, Authorization, Mcp-Session-Id, Mcp-Protocol-Version',
   'Access-Control-Expose-Headers': 'Mcp-Session-Id, X-CTC-Tier, X-RateLimit-Policy, Retry-After',
 };
+const securityHeaders = {
+  'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
+  'X-Content-Type-Options': 'nosniff',
+  'Referrer-Policy': 'strict-origin-when-cross-origin',
+  'Permissions-Policy': 'accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()',
+};
 const html = (body: string, status = 200) => new Response(body, {
   status, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store',
-    'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
-    'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'strict-origin-when-cross-origin' },
+    'Content-Security-Policy': `default-src 'none'; style-src ${PAGE_STYLE_CSP_HASH}; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`,
+    'X-Frame-Options': 'DENY', 'Cross-Origin-Opener-Policy': 'same-origin' },
 });
-const tierHeaders = (tier: Tier) => ({ ...cors, 'X-CTC-Tier': tier, 'X-RateLimit-Policy': TIERS[tier].policy });
+const tierHeaders = (tier: Tier) => ({ ...cors, 'Cache-Control': 'no-store, no-transform', 'X-CTC-Tier': tier, 'X-RateLimit-Policy': TIERS[tier].policy });
 const anonymousHeaders = tierHeaders('anonymous');
-/** /auth/mcp also exposes its challenge, so a browser-based client can read where to sign in. /mcp keeps the
- *  shared headers byte for byte. */
+/** /auth/mcp also exposes WWW-Authenticate so a browser-based client can read where to sign in; /mcp uses
+ *  tierHeaders without it. */
 const signInHeaders = (headers: Record<string, string>) =>
   ({ ...headers, 'Access-Control-Expose-Headers': `${cors['Access-Control-Expose-Headers']}, WWW-Authenticate` });
 /** RFC 6750 and RFC 9728: a 401 from /auth/mcp names its metadata, which names ctc-auth. */
@@ -99,43 +105,62 @@ const refusal = (decision: AuthDecision, headers: Record<string, string>, env: E
 };
 /** How long an admitted caller has to finish its upload before it gets 408. */
 const UPLOAD_DEADLINE_MS = 10_000;
+/** Single-message JSON POST body cap (64 KiB). */
+const MAX_REQUEST_BODY_SIZE = 64 * 1024;
+class BatchNotSupported extends Schema.TaggedError<BatchNotSupported>()('BatchNotSupported', {}) {}
+class DenyListUnavailable extends Schema.TaggedError<DenyListUnavailable>()('DenyListUnavailable', {}) {}
 const hasJsonBody = (request: Request) => request.method === 'POST' && isJsonContentType(request.headers.get('Content-Type'));
 /** A JSON POST's body, read to the end from a clone once the caller is admitted, within the upload deadline. The
- *  handler still gets the original. The cap is the MCP SDK's own transport limit, which it also enforces; this
- *  keeps the guarantee if that default changes. Too large or unreadable is judged in meter. */
+ *  handler still gets the original. Too large or unreadable is judged in meter. */
 type Body = Exit.Exit<string, BodyTooLarge | BodyUnreadable>;
-const readBody = (request: Request): Promise<Body | 'timed_out'> => Effect.runPromise(Effect.suspend(() =>
-  hasJsonBody(request) ? readUpTo(request.clone().body, DEFAULT_MAX_REQUEST_BODY_SIZE) : Effect.succeed('')).pipe(
-  Effect.exit,
-  Effect.timeoutOrElse({ duration: UPLOAD_DEADLINE_MS, orElse: () => Effect.succeed('timed_out' as const) }),
-));
-/** Spend this request's tool calls on the caller's daily quota. Gives a Response when the request must not go
- *  through, otherwise the time its lookups' not-found slots were reserved at, if any. Only tools/call
- *  requests spend, so initialise and tools/list never touch the counter, and neither does a body the
- *  transport will refuse as not JSON. */
-const meter = async (body: Body, env: Env, decision: AuthDecision, headers: Record<string, string>): Promise<Response | { usage: Usage; reservedAt?: number }> => {
+const readBody = Effect.fn('readBody')(function* (request: Request): Effect.fn.Return<Body | 'timed_out'> {
+  return yield* (hasJsonBody(request) ? readUpTo(request.clone().body, MAX_REQUEST_BODY_SIZE) : Effect.succeed('')).pipe(
+    Effect.exit,
+    Effect.timeoutOrElse({ duration: UPLOAD_DEADLINE_MS, orElse: () => Effect.succeed('timed_out' as const) }),
+  );
+});
+/** Spend this request's tool calls or resource reads on the caller's daily quota. Gives a Response when the
+ *  request must not go through, otherwise the time its lookups' not-found slots were reserved at, if any.
+ *  JSON-RPC batch arrays are rejected with HTTP 400 before any quota reservation or upstream fetch. Only
+ *  tools/call and resources/read spend, so initialise, tools/list and resources/list never touch the counter,
+ *  and neither does a body the transport will refuse as not JSON. */
+const meter = Effect.fn('meter')(function* (
+  body: Body, env: Env, decision: AuthDecision, headers: Record<string, string>,
+): Effect.fn.Return<Response | { usage: Usage; reservedAt?: number }> {
   const { caller } = decision;
-  const outcome = await Effect.runPromise(Effect.gen(function* () {
+  const outcome = yield* Effect.gen(function* () {
     // A body too large to read cannot be counted, so it is refused rather than served uncounted.
     const calls = callsIn(yield* body);
-    // With the deny list unreadable, only a request that runs no tool goes on: any tool call, batched or not, is
-    // a 503, as it would be for any other storage failure.
-    if (decision.denyListUnchecked && calls.usage.toolCalls > 0) return null;
+    // Reject JSON-RPC batch arrays before any Durable Object quota reservation or deny-list check.
+    if (calls.batch) return yield* new BatchNotSupported({});
+    // With the deny list unreadable, only a request that runs no tool or resource read goes on: any
+    // tools/call or resources/read is a 503, as it would be for any other storage failure.
+    if (decision.denyListUnchecked && calls.usage.toolCalls > 0) return yield* new DenyListUnavailable({});
     return { calls, verdict: yield* enforceQuota(env, caller, calls.usage) };
   }).pipe(
-    Effect.catchTag('BodyTooLarge', () => Effect.succeed('too_large' as const)),
+    Effect.catchTags({
+      BodyTooLarge: () => Effect.succeed('too_large' as const),
+      BatchNotSupported: () => Effect.succeed('batch_not_supported' as const),
+      DenyListUnavailable: () => Effect.succeed(null),
+    }),
     Effect.catchCause(() => Effect.succeed(null)),
-  ));
+  );
   if (outcome === 'too_large') return apiError(413, 'payload_too_large', headers);
+  if (outcome === 'batch_not_supported') {
+    return Response.json(
+      { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Batch requests are not supported.' } },
+      { status: 400, headers },
+    );
+  }
   if (!outcome) return apiError(503, 'service_unavailable', headers);
   const { calls, verdict } = outcome;
   if (verdict.ok) return { usage: calls.usage, reservedAt: verdict.reservedAt };
   // A JSON-RPC error, so an MCP client shows the message; HTTP 429 and Retry-After stay for everything else.
   const error = (id: RpcId | null) => ({ jsonrpc: '2.0', id, error: { code: -32000, message: REFUSALS[verdict.quota].message,
     data: { error: 'quota_exceeded', quota: verdict.quota, retry_after: verdict.retryAfter, contact: REFUSALS[verdict.quota].contact } } });
-  return Response.json(calls.batch ? calls.ids.map(error) : error(calls.ids[0] ?? null),
+  return Response.json(error(calls.ids[0] ?? null),
     { status: 429, headers: { ...headers, 'Retry-After': String(verdict.retryAfter) } });
-};
+});
 /** Run an admitted, metered request through the MCP handler. */
 const serve = async (request: Request, env: Env, ctx: ExecutionContext, admitted: {
   origin: URL | null; caller: Caller; headers: Record<string, string>; usage: Usage; reservedAt?: number;
@@ -153,14 +178,15 @@ const serve = async (request: Request, env: Env, ctx: ExecutionContext, admitted
       return Effect.sync(() => ctx.waitUntil(Effect.runPromise(settleLookup(env, caller, missed, reserved, owed ? refund : undefined))));
     } }), {
     route: new URL(request.url).pathname, corsOptions: false,
+    maxRequestBodySize: MAX_REQUEST_BODY_SIZE,
     // This public, cookie-free API accepts every valid HTTP(S) browser origin.
     allowedOriginHostnames: origin ? [origin.hostname] : [],
     allowedHostnames: [new URL(env.PUBLIC_ORIGIN).hostname, 'localhost', '127.0.0.1', '[::1]'],
   });
   try {
     const response = await handler(request, env, ctx);
-    // The transport validates the whole request (headers, every message in a batch) before it dispatches
-    // anything, and answers a refusal with a 4xx. A refused request ran no tool, so its charge comes back.
+    // The transport validates the request (headers and JSON-RPC message) before it dispatches anything,
+    // and answers a refusal with a 4xx. A refused request ran no tool, so its charge comes back.
     if (response.status >= 400 && response.status < 500 && dispatched === 0 && usage.toolCalls > 0) {
       ctx.waitUntil(Effect.runPromise(refundQuota(env, caller, usage, reservedAt)));
     }
@@ -200,7 +226,7 @@ const mcpEndpoint = async (request: Request, env: Env, ctx: ExecutionContext, si
   if (refused) return refused;
   const { caller } = admitted;
   const headers = routeHeaders(tierHeaders(caller.tier));
-  const body = await readBody(request);
+  const body = await Effect.runPromise(readBody(request));
   if (body === 'timed_out') return apiError(408, 'request_timeout', headers);
   // The credential again once the upload is in, so a grant withdrawn or a key revoked while it arrived stops the
   // request before any tool runs. A request with no body had nothing to wait for.
@@ -208,36 +234,39 @@ const mcpEndpoint = async (request: Request, env: Env, ctx: ExecutionContext, si
   if (!decision) return unavailable();
   const refusedAfterUpload = turnedAway(decision);
   if (refusedAfterUpload) return refusedAfterUpload;
-  const metered = await meter(body, env, decision, headers);
+  const metered = await Effect.runPromise(meter(body, env, decision, headers));
   if (metered instanceof Response) return metered;
   return serve(request, env, ctx, { origin, caller, headers, ...metered });
 };
+const route = async (request: Request, env: Env, ctx: ExecutionContext): Promise<Response> => {
+  const path = new URL(request.url).pathname;
+  // /auth/mcp exists only with OAuth on; otherwise it is the plain 404 it is today.
+  if (path === '/mcp' || (path === RESOURCE_PATH && oauthEnabled(env))) return mcpEndpoint(request, env, ctx, path === RESOURCE_PATH);
+  if (path === '/health' && request.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors });
+  if (path === '/health' && request.method === 'GET') {
+    return Response.json({ ok: true, version, upstream: env.SITE_ORIGIN }, { headers: cors });
+  }
+  if (path === '/' && request.method === 'GET') return html(landing(env.PUBLIC_ORIGIN, oauthEnabled(env)));
+  if (path === '/register' && request.method === 'GET') return html(registrationForm());
+  if (path === '/register' && request.method === 'POST') {
+    const outcome = await Effect.runPromise(registerSafely(request, env));
+    if (outcome.sent) return html(registrationSuccess());
+    return html(outcome.status >= 500 ? registrationFailure() : registrationForm('message' in outcome ? outcome.message : ''), outcome.status);
+  }
+  const discovery = wellKnown(path, request.method, env);
+  if (discovery) return discovery;
+  if (['/logo.png', '/logo-512.png', '/logo-400.png', '/favicon.ico', '/apple-touch-icon.png', '/walkthrough.mp4'].includes(path) && request.method === 'GET') {
+    if (path === '/logo.png') {
+      const alias = new URL(request.url);
+      alias.pathname = '/logo-512.png';
+      return env.ASSETS.fetch(new Request(alias, request));
+    }
+    return env.ASSETS.fetch(request);
+  }
+  return apiError(404, 'not_found', {});
+};
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-    const path = new URL(request.url).pathname;
-    // /auth/mcp exists only with OAuth on; otherwise it is the plain 404 it is today.
-    if (path === '/mcp' || (path === RESOURCE_PATH && oauthEnabled(env))) return mcpEndpoint(request, env, ctx, path === RESOURCE_PATH);
-    if (path === '/health' && request.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors });
-    if (path === '/health' && request.method === 'GET') {
-      return Response.json({ ok: true, version, upstream: env.SITE_ORIGIN }, { headers: cors });
-    }
-    if (path === '/' && request.method === 'GET') return html(landing(env.PUBLIC_ORIGIN, oauthEnabled(env)));
-    if (path === '/register' && request.method === 'GET') return html(registrationForm());
-    if (path === '/register' && request.method === 'POST') {
-      const outcome = await Effect.runPromise(registerSafely(request, env));
-      if (outcome.sent) return html(registrationSuccess());
-      return html(outcome.status >= 500 ? registrationFailure() : registrationForm('message' in outcome ? outcome.message : ''), outcome.status);
-    }
-    const discovery = wellKnown(path, request.method, env);
-    if (discovery) return discovery;
-    if (['/logo.png', '/logo-512.png', '/logo-400.png', '/favicon.ico', '/apple-touch-icon.png', '/walkthrough.mp4'].includes(path) && request.method === 'GET') {
-      if (path === '/logo.png') {
-        const alias = new URL(request.url);
-        alias.pathname = '/logo-512.png';
-        return env.ASSETS.fetch(new Request(alias, request));
-      }
-      return env.ASSETS.fetch(request);
-    }
-    return apiError(404, 'not_found', {});
+    return decorate(await route(request, env, ctx), securityHeaders);
   },
 } satisfies ExportedHandler<Env>;

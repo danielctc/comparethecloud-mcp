@@ -29,3 +29,36 @@ jobs:
       - run: npm ci --no-audit --no-fund
       - name: Types, lint, tests and limits
         run: npm run check
+      - name: Install gitleaks
+        shell: bash
+        run: |
+          set -euo pipefail
+          GITLEAKS_VERSION="8.30.1"
+          case "$(uname -m)" in
+            x86_64)
+              ARCH="linux_x64"
+              SHA256="551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+              ;;
+            aarch64|arm64)
+              ARCH="linux_arm64"
+              SHA256="e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080"
+              ;;
+            *)
+              echo "Unsupported architecture: $(uname -m)" >&2
+              exit 1
+              ;;
+          esac
+          TMP_DIR="$(mktemp -d)"
+          ARCHIVE="${TMP_DIR}/gitleaks_${GITLEAKS_VERSION}_${ARCH}.tar.gz"
+          curl -fsSL -o "${ARCHIVE}" "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_${ARCH}.tar.gz"
+          echo "${SHA256}  ${ARCHIVE}" | sha256sum -c -
+          INSTALL_DIR="${RUNNER_TEMP:-/tmp}/gitleaks-${GITLEAKS_VERSION}"
+          mkdir -p "${INSTALL_DIR}"
+          tar -xzf "${ARCHIVE}" -C "${INSTALL_DIR}" gitleaks
+          chmod +x "${INSTALL_DIR}/gitleaks"
+          rm -rf "${TMP_DIR}"
+          echo "${INSTALL_DIR}" >> "${GITHUB_PATH}"
+      - name: Hygiene and secrets
+        run: node scripts/check-hygiene.mjs
+      - name: Dependency audit
+        run: npm audit --audit-level=high
