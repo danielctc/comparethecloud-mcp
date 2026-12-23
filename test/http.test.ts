@@ -368,9 +368,10 @@ it('aliases GET /logo.png to /logo-512.png when fetching static assets', async (
   expect(new URL(forwarded.url).pathname).toBe('/logo-512.png');
 });
 
-it('dispatches a JSON-RPC POST without cloning the request while preserving headers and payload', async () => {
+it('dispatches a JSON-RPC POST without cloning the request while preserving headers, signal and payload', async () => {
   const { env } = mockEnv();
   vi.stubGlobal('fetch', vi.fn(async () => Response.json({ total: 42, categories: [{ name: 'Cloud', slug: 'cloud', count: 4 }] })));
+  const controller = new AbortController();
   const post = request('/mcp', {
     method: 'POST',
     headers: {
@@ -382,10 +383,20 @@ it('dispatches a JSON-RPC POST without cloning the request while preserving head
       'CF-Connecting-IP': '192.0.2.31',
     },
     body: JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'directory_stats', arguments: {} } }),
+    signal: controller.signal,
   });
   const cloneSpy = vi.spyOn(post, 'clone');
+  const OriginalRequest = globalThis.Request;
+  const constructedInits: RequestInit[] = [];
+  vi.stubGlobal('Request', class extends OriginalRequest {
+    constructor(input: RequestInfo | URL, init?: RequestInit) {
+      super(input, init);
+      if (init) constructedInits.push(init);
+    }
+  });
   const response = await worker.fetch(post, env, createExecutionContext());
   expect(cloneSpy).not.toHaveBeenCalled();
+  expect(constructedInits.some(init => init.signal === post.signal && init.body instanceof Uint8Array)).toBe(true);
   expect(response.status).toBe(200);
   expect(response.headers.get('X-CTC-Tier')).toBe('anonymous');
   const text = await response.text();

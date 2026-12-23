@@ -3,7 +3,7 @@ import { createMcpHandler } from 'agents/mcp/server';
 import { Effect, Schema, type Exit } from 'effect';
 import { version } from '../package.json';
 import { SITE_URL, TIERS, type Caller, type Env, type Tier } from './env';
-import { readUpTo, type BodyTooLarge, type BodyUnreadable } from './core/body';
+import { decodeUtf8, readBytesUpTo, type BodyTooLarge, type BodyUnreadable } from './core/body';
 import { connectorRanges } from './core/connectors';
 import type { Cidr } from './core/ip';
 import { authorise, recheck, type AuthDecision } from './core/keys';
@@ -119,35 +119,36 @@ const publicHostname = (origin: string): string => {
   }
   return cachedPublicHostname!;
 };
-/** A JSON POST's body, read once the caller is admitted, within the upload deadline. The handler receives
- *  a reconstructed Request carrying this text so the stream is never cloned. Too large or unreadable is judged
- *  in meter. */
-type Body = Exit.Exit<string, BodyTooLarge | BodyUnreadable>;
+const EMPTY_BODY = new Uint8Array(0);
+/** A JSON POST's raw body bytes, read once the caller is admitted, within the upload deadline. The handler
+ *  receives a reconstructed Request carrying the exact same bytes and signal so the stream is never cloned.
+ *  Too large or unreadable is judged in meter. */
+type Body = Exit.Exit<Uint8Array, BodyTooLarge | BodyUnreadable>;
 const readBody = Effect.fn('readBody')(function* (request: Request, isJsonPost: boolean): Effect.fn.Return<Body | 'timed_out'> {
-  return yield* (isJsonPost ? readUpTo(request.body, MAX_REQUEST_BODY_SIZE) : Effect.succeed('')).pipe(
+  return yield* (isJsonPost ? readBytesUpTo(request.body, MAX_REQUEST_BODY_SIZE) : Effect.succeed(EMPTY_BODY)).pipe(
     Effect.exit,
     Effect.timeoutOrElse({ duration: UPLOAD_DEADLINE_MS, orElse: () => Effect.succeed('timed_out' as const) }),
   );
 });
 /** Spend this request's tool calls or resource reads on the caller's daily quota. Gives a Response when the
- *  request must not go through, otherwise the decoded body text and the time its lookups' not-found slots were
+ *  request must not go through, otherwise the raw body bytes and the time its lookups' not-found slots were
  *  reserved at, if any. JSON-RPC batch arrays are rejected with HTTP 400 before any quota reservation or
  *  upstream fetch. Only tools/call and resources/read spend, so initialise, tools/list and resources/list never
  *  touch the counter, and neither does a body the transport will refuse as not JSON. */
 const meter = Effect.fn('meter')(function* (
   body: Body, env: Env, decision: AuthDecision, headers: Record<string, string>,
-): Effect.fn.Return<Response | { text: string; usage: Usage; reservedAt?: number }> {
+): Effect.fn.Return<Response | { bytes: Uint8Array; usage: Usage; reservedAt?: number }> {
   const { caller } = decision;
   const outcome = yield* Effect.gen(function* () {
     // A body too large to read cannot be counted, so it is refused rather than served uncounted.
-    const text = yield* body;
-    const calls = callsIn(text);
+    const bytes = yield* body;
+    const calls = callsIn(decodeUtf8(bytes));
     // Reject JSON-RPC batch arrays before any Durable Object quota reservation or deny-list check.
     if (calls.batch) return yield* new BatchNotSupported({});
     // With the deny list unreadable, only a request that runs no tool or resource read goes on: any
     // tools/call or resources/read is a 503, as it would be for any other storage failure.
     if (decision.denyListUnchecked && calls.usage.toolCalls > 0) return yield* new DenyListUnavailable({});
-    return { text, calls, verdict: yield* enforceQuota(env, caller, calls.usage) };
+    return { bytes, calls, verdict: yield* enforceQuota(env, caller, calls.usage) };
   }).pipe(
     Effect.catchTags({
       BodyTooLarge: () => Effect.succeed('too_large' as const),
@@ -164,8 +165,8 @@ const meter = Effect.fn('meter')(function* (
     );
   }
   if (!outcome) return apiError(503, 'service_unavailable', headers);
-  const { text, calls, verdict } = outcome;
-  if (verdict.ok) return { text, usage: calls.usage, reservedAt: verdict.reservedAt };
+  const { bytes, calls, verdict } = outcome;
+  if (verdict.ok) return { bytes, usage: calls.usage, reservedAt: verdict.reservedAt };
   // A JSON-RPC error, so an MCP client shows the message; HTTP 429 and Retry-After stay for everything else.
   const error = (id: RpcId | null) => ({ jsonrpc: '2.0', id, error: { code: -32000, message: REFUSALS[verdict.quota].message,
     data: { error: 'quota_exceeded', quota: verdict.quota, retry_after: verdict.retryAfter, contact: REFUSALS[verdict.quota].contact } } });
@@ -248,9 +249,9 @@ const mcpEndpoint = async (request: Request, env: Env, ctx: ExecutionContext, pa
   if (refusedAfterUpload) return refusedAfterUpload;
   const metered = await Effect.runPromise(meter(body, env, decision, headers));
   if (metered instanceof Response) return metered;
-  const { text, usage, reservedAt } = metered;
+  const { bytes, usage, reservedAt } = metered;
   const forwarded = isJsonPost
-    ? new Request(request.url, { method: request.method, headers: request.headers, body: text })
+    ? new Request(request.url, { method: request.method, headers: request.headers, body: bytes, signal: request.signal })
     : request;
   return serve(forwarded, env, ctx, { path, origin, caller, headers, usage, reservedAt });
 };
