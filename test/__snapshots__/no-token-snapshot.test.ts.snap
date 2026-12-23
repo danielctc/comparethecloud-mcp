@@ -21,8 +21,28 @@ exports[`no-token GET /mcp is byte-identical to the captured response 1`] = `
       "Mcp-Session-Id, X-CTC-Tier, X-RateLimit-Policy, Retry-After",
     ],
     [
+      "cache-control",
+      "no-store, no-transform",
+    ],
+    [
       "content-type",
       "application/json",
+    ],
+    [
+      "permissions-policy",
+      "accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()",
+    ],
+    [
+      "referrer-policy",
+      "strict-origin-when-cross-origin",
+    ],
+    [
+      "strict-transport-security",
+      "max-age=31536000; includeSubDomains",
+    ],
+    [
+      "x-content-type-options",
+      "nosniff",
     ],
     [
       "x-ctc-tier",
@@ -62,7 +82,7 @@ data: {"result":{"content":[{"type":"text","text":"Source: Compare the Cloud (ww
     ],
     [
       "cache-control",
-      "no-cache, no-transform",
+      "no-store, no-transform",
     ],
     [
       "connection",
@@ -73,8 +93,24 @@ data: {"result":{"content":[{"type":"text","text":"Source: Compare the Cloud (ww
       "text/event-stream",
     ],
     [
+      "permissions-policy",
+      "accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()",
+    ],
+    [
+      "referrer-policy",
+      "strict-origin-when-cross-origin",
+    ],
+    [
+      "strict-transport-security",
+      "max-age=31536000; includeSubDomains",
+    ],
+    [
       "x-accel-buffering",
       "no",
+    ],
+    [
+      "x-content-type-options",
+      "nosniff",
     ],
     [
       "x-ctc-tier",
@@ -114,7 +150,7 @@ data: {"result":{"tools":[{"name":"search_providers","title":"Search providers",
     ],
     [
       "cache-control",
-      "no-cache, no-transform",
+      "no-store, no-transform",
     ],
     [
       "connection",
@@ -125,8 +161,24 @@ data: {"result":{"tools":[{"name":"search_providers","title":"Search providers",
       "text/event-stream",
     ],
     [
+      "permissions-policy",
+      "accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()",
+    ],
+    [
+      "referrer-policy",
+      "strict-origin-when-cross-origin",
+    ],
+    [
+      "strict-transport-security",
+      "max-age=31536000; includeSubDomains",
+    ],
+    [
       "x-accel-buffering",
       "no",
+    ],
+    [
+      "x-content-type-options",
+      "nosniff",
     ],
     [
       "x-ctc-tier",
@@ -166,7 +218,7 @@ data: {"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{"listCh
     ],
     [
       "cache-control",
-      "no-cache, no-transform",
+      "no-store, no-transform",
     ],
     [
       "connection",
@@ -177,8 +229,24 @@ data: {"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{"listCh
       "text/event-stream",
     ],
     [
+      "permissions-policy",
+      "accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()",
+    ],
+    [
+      "referrer-policy",
+      "strict-origin-when-cross-origin",
+    ],
+    [
+      "strict-transport-security",
+      "max-age=31536000; includeSubDomains",
+    ],
+    [
       "x-accel-buffering",
       "no",
+    ],
+    [
+      "x-content-type-options",
+      "nosniff",
     ],
     [
       "x-ctc-tier",
@@ -214,8 +282,28 @@ exports[`no-token malformed JSON body is byte-identical to the captured response
       "Mcp-Session-Id, X-CTC-Tier, X-RateLimit-Policy, Retry-After",
     ],
     [
+      "cache-control",
+      "no-store, no-transform",
+    ],
+    [
       "content-type",
       "application/json",
+    ],
+    [
+      "permissions-policy",
+      "accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()",
+    ],
+    [
+      "referrer-policy",
+      "strict-origin-when-cross-origin",
+    ],
+    [
+      "strict-transport-security",
+      "max-age=31536000; includeSubDomains",
+    ],
+    [
+      "x-content-type-options",
+      "nosniff",
     ],
     [
       "x-ctc-tier",
@@ -255,7 +343,7 @@ data: {"result":{},"jsonrpc":"2.0","id":1}
     ],
     [
       "cache-control",
-      "no-cache, no-transform",
+      "no-store, no-transform",
     ],
     [
       "connection",
@@ -266,8 +354,24 @@ data: {"result":{},"jsonrpc":"2.0","id":1}
       "text/event-stream",
     ],
     [
+      "permissions-policy",
+      "accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()",
+    ],
+    [
+      "referrer-policy",
+      "strict-origin-when-cross-origin",
+    ],
+    [
+      "strict-transport-security",
+      "max-age=31536000; includeSubDomains",
+    ],
+    [
       "x-accel-buffering",
       "no",
+    ],
+    [
+      "x-content-type-options",
+      "nosniff",
     ],
     [
       "x-ctc-tier",
@@ -307,7 +411,7 @@ data: {"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"Method not found
     ],
     [
       "cache-control",
-      "no-cache, no-transform",
+      "no-store, no-transform",
     ],
     [
       "connection",
@@ -318,8 +422,24 @@ data: {"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"Method not found
       "text/event-stream",
     ],
     [
+      "permissions-policy",
+      "accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()",
+    ],
+    [
+      "referrer-policy",
+      "strict-origin-when-cross-origin",
+    ],
+    [
+      "strict-transport-security",
+      "max-age=31536000; includeSubDomains",
+    ],
+    [
       "x-accel-buffering",
       "no",
+    ],
+    [
+      "x-content-type-options",
+      "nosniff",
     ],
     [
       "x-ctc-tier",
@@ -359,7 +479,7 @@ data: {"result":{"resources":[{"uri":"ctc://llms.txt","name":"site-guide","title
     ],
     [
       "cache-control",
-      "no-cache, no-transform",
+      "no-store, no-transform",
     ],
     [
       "connection",
@@ -370,8 +490,24 @@ data: {"result":{"resources":[{"uri":"ctc://llms.txt","name":"site-guide","title
       "text/event-stream",
     ],
     [
+      "permissions-policy",
+      "accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()",
+    ],
+    [
+      "referrer-policy",
+      "strict-origin-when-cross-origin",
+    ],
+    [
+      "strict-transport-security",
+      "max-age=31536000; includeSubDomains",
+    ],
+    [
       "x-accel-buffering",
       "no",
+    ],
+    [
+      "x-content-type-options",
+      "nosniff",
     ],
     [
       "x-ctc-tier",
@@ -411,7 +547,7 @@ data: {"result":{"contents":[{"uri":"ctc://llms.txt","mimeType":"text/plain","te
     ],
     [
       "cache-control",
-      "no-cache, no-transform",
+      "no-store, no-transform",
     ],
     [
       "connection",
@@ -422,8 +558,24 @@ data: {"result":{"contents":[{"uri":"ctc://llms.txt","mimeType":"text/plain","te
       "text/event-stream",
     ],
     [
+      "permissions-policy",
+      "accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()",
+    ],
+    [
+      "referrer-policy",
+      "strict-origin-when-cross-origin",
+    ],
+    [
+      "strict-transport-security",
+      "max-age=31536000; includeSubDomains",
+    ],
+    [
       "x-accel-buffering",
       "no",
+    ],
+    [
+      "x-content-type-options",
+      "nosniff",
     ],
     [
       "x-ctc-tier",
@@ -463,7 +615,7 @@ data: {"result":{"resourceTemplates":[]},"jsonrpc":"2.0","id":1}
     ],
     [
       "cache-control",
-      "no-cache, no-transform",
+      "no-store, no-transform",
     ],
     [
       "connection",
@@ -474,8 +626,24 @@ data: {"result":{"resourceTemplates":[]},"jsonrpc":"2.0","id":1}
       "text/event-stream",
     ],
     [
+      "permissions-policy",
+      "accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()",
+    ],
+    [
+      "referrer-policy",
+      "strict-origin-when-cross-origin",
+    ],
+    [
+      "strict-transport-security",
+      "max-age=31536000; includeSubDomains",
+    ],
+    [
       "x-accel-buffering",
       "no",
+    ],
+    [
+      "x-content-type-options",
+      "nosniff",
     ],
     [
       "x-ctc-tier",
@@ -515,7 +683,7 @@ data: {"result":{"content":[{"type":"text","text":"{\\"id\\":\\"provider:example
     ],
     [
       "cache-control",
-      "no-cache, no-transform",
+      "no-store, no-transform",
     ],
     [
       "connection",
@@ -526,8 +694,24 @@ data: {"result":{"content":[{"type":"text","text":"{\\"id\\":\\"provider:example
       "text/event-stream",
     ],
     [
+      "permissions-policy",
+      "accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()",
+    ],
+    [
+      "referrer-policy",
+      "strict-origin-when-cross-origin",
+    ],
+    [
+      "strict-transport-security",
+      "max-age=31536000; includeSubDomains",
+    ],
+    [
       "x-accel-buffering",
       "no",
+    ],
+    [
+      "x-content-type-options",
+      "nosniff",
     ],
     [
       "x-ctc-tier",
@@ -567,7 +751,7 @@ data: {"result":{"content":[{"type":"text","text":"Source: Compare the Cloud (ww
     ],
     [
       "cache-control",
-      "no-cache, no-transform",
+      "no-store, no-transform",
     ],
     [
       "connection",
@@ -578,8 +762,24 @@ data: {"result":{"content":[{"type":"text","text":"Source: Compare the Cloud (ww
       "text/event-stream",
     ],
     [
+      "permissions-policy",
+      "accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()",
+    ],
+    [
+      "referrer-policy",
+      "strict-origin-when-cross-origin",
+    ],
+    [
+      "strict-transport-security",
+      "max-age=31536000; includeSubDomains",
+    ],
+    [
       "x-accel-buffering",
       "no",
+    ],
+    [
+      "x-content-type-options",
+      "nosniff",
     ],
     [
       "x-ctc-tier",
@@ -619,7 +819,7 @@ data: {"result":{"content":[{"type":"text","text":"Source: Compare the Cloud (ww
     ],
     [
       "cache-control",
-      "no-cache, no-transform",
+      "no-store, no-transform",
     ],
     [
       "connection",
@@ -630,8 +830,24 @@ data: {"result":{"content":[{"type":"text","text":"Source: Compare the Cloud (ww
       "text/event-stream",
     ],
     [
+      "permissions-policy",
+      "accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()",
+    ],
+    [
+      "referrer-policy",
+      "strict-origin-when-cross-origin",
+    ],
+    [
+      "strict-transport-security",
+      "max-age=31536000; includeSubDomains",
+    ],
+    [
       "x-accel-buffering",
       "no",
+    ],
+    [
+      "x-content-type-options",
+      "nosniff",
     ],
     [
       "x-ctc-tier",
@@ -671,7 +887,7 @@ data: {"result":{"content":[{"type":"text","text":"Source: Compare the Cloud (ww
     ],
     [
       "cache-control",
-      "no-cache, no-transform",
+      "no-store, no-transform",
     ],
     [
       "connection",
@@ -682,8 +898,24 @@ data: {"result":{"content":[{"type":"text","text":"Source: Compare the Cloud (ww
       "text/event-stream",
     ],
     [
+      "permissions-policy",
+      "accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()",
+    ],
+    [
+      "referrer-policy",
+      "strict-origin-when-cross-origin",
+    ],
+    [
+      "strict-transport-security",
+      "max-age=31536000; includeSubDomains",
+    ],
+    [
       "x-accel-buffering",
       "no",
+    ],
+    [
+      "x-content-type-options",
+      "nosniff",
     ],
     [
       "x-ctc-tier",
@@ -723,7 +955,7 @@ data: {"result":{"content":[{"type":"text","text":"Source: Compare the Cloud (ww
     ],
     [
       "cache-control",
-      "no-cache, no-transform",
+      "no-store, no-transform",
     ],
     [
       "connection",
@@ -734,8 +966,24 @@ data: {"result":{"content":[{"type":"text","text":"Source: Compare the Cloud (ww
       "text/event-stream",
     ],
     [
+      "permissions-policy",
+      "accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()",
+    ],
+    [
+      "referrer-policy",
+      "strict-origin-when-cross-origin",
+    ],
+    [
+      "strict-transport-security",
+      "max-age=31536000; includeSubDomains",
+    ],
+    [
       "x-accel-buffering",
       "no",
+    ],
+    [
+      "x-content-type-options",
+      "nosniff",
     ],
     [
       "x-ctc-tier",
@@ -775,7 +1023,7 @@ data: {"result":{"tools":[{"name":"search_providers","title":"Search providers",
     ],
     [
       "cache-control",
-      "no-cache, no-transform",
+      "no-store, no-transform",
     ],
     [
       "connection",
@@ -786,8 +1034,24 @@ data: {"result":{"tools":[{"name":"search_providers","title":"Search providers",
       "text/event-stream",
     ],
     [
+      "permissions-policy",
+      "accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()",
+    ],
+    [
+      "referrer-policy",
+      "strict-origin-when-cross-origin",
+    ],
+    [
+      "strict-transport-security",
+      "max-age=31536000; includeSubDomains",
+    ],
+    [
       "x-accel-buffering",
       "no",
+    ],
+    [
+      "x-content-type-options",
+      "nosniff",
     ],
     [
       "x-ctc-tier",
