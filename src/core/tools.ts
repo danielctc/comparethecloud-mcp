@@ -1,7 +1,8 @@
 import { Effect, Predicate, Schema } from 'effect';
 import { z } from 'zod';
-import { definitions, KNOWLEDGE_ID } from './tool-input';
+import { definitions, isValidKnowledgeId, type ToolDefinition } from './tool-input';
 import * as S from './schemas';
+import { CONTENT_TYPES, type ContentType } from './shared';
 import { SITE_URL } from '../env';
 import { siteGuide, truncate, upstreamJson, type UpstreamContext } from './upstream';
 
@@ -16,7 +17,7 @@ export type ToolName = keyof typeof toolTitles;
 interface ToolInput {
   q?: string; category?: string; location?: string; limit?: number;
   slug?: string; query?: string; id?: string; facet?: 'primary_category' | 'location_city' | 'services';
-  type?: 'article' | 'news' | 'opinion';
+  type?: ContentType;
 }
 interface ToolResult {
   [key: string]: unknown;
@@ -41,6 +42,8 @@ const filterEq = (field: string, value: string) => `${field} = "${value.replace(
 /** The author line for a content item: www sends a name-and-slug object, a plain name, or nothing. */
 const authorName = (author: string | { name: string } | null | undefined) =>
   typeof author === 'string' ? author : author?.name ?? null;
+const formatCitation = (item: { author?: string | { name: string } | null; publishedAt?: string | null; url: string }) =>
+  `Compare the Cloud, ${authorName(item.author) ?? 'author not supplied'}, ${item.publishedAt ?? 'date not supplied'}, ${item.url}`;
 // get_provider is the one full-profile path and spends the profile quota, so search and similar results
 // are summaries in both blocks: a description cut to a snippet and no services list.
 const SNIPPET = 280;
@@ -68,7 +71,7 @@ const knowledgeSearch = Effect.fn('knowledgeSearch')(function* (query: string, c
     ...content.items.map(item => ({ id: `${item.type}:${item.slug}`, title: item.title, url: item.url })),
   ];
   // A slug fetch cannot address (a slash, a colon, a dot segment) must not be offered as an id.
-  return knowledgeResult({ results: results.filter(entry => KNOWLEDGE_ID.test(entry.id) && !['.', '..'].includes(entry.id.split(':')[1]!)) });
+  return knowledgeResult({ results: results.filter(entry => isValidKnowledgeId(entry.id)) });
 });
 const knowledgeFetch = Effect.fn('knowledgeFetch')(function* (id: string, context: UpstreamContext) {
   const [type, slug] = id.split(':') as [string, string];
@@ -121,7 +124,7 @@ const execute = Effect.fn('executeTool')(function* (name: ToolName, input: ToolI
       const query = new URLSearchParams({ q: input.q ?? '', limit: String(clamp(input.limit, 10, 20)) });
       if (input.type) query.set('type', input.type);
       const data = yield* upstreamJson(context, `/api/content/search?${query}`, S.ContentSearch);
-      return result(data.items.map(item => `- [${oneLine(item.title)}](${item.url}) (${item.type})\n  ${oneLine(item.summary)}\n  Compare the Cloud, ${authorName(item.author) ?? 'author not supplied'}, ${item.publishedAt ?? 'date not supplied'}, ${item.url}`).join('\n\n'), data);
+      return result(data.items.map(item => `- [${oneLine(item.title)}](${item.url}) (${item.type})\n  ${oneLine(item.summary)}\n  ${formatCitation(item)}`).join('\n\n'), data);
     }
     case 'get_content': {
       const data = yield* upstreamJson(context, `/api/content/${input.type}/${encodeURIComponent(input.slug!)}`, S.Content);
@@ -129,7 +132,7 @@ const execute = Effect.fn('executeTool')(function* (name: ToolName, input: ToolI
       // The body appears in both blocks on purpose: the MCP spec treats structuredContent as the
       // machine-readable result and the text block as its readable mirror, so neither may drop it.
       const item = { ...data.item, text };
-      return result(`# ${item.title}\n\n${text}${truncated ? '\n\n[truncated at 60,000 characters]' : ''}\n\nCompare the Cloud, ${authorName(item.author) ?? 'author not supplied'}, ${item.publishedAt ?? 'date not supplied'}, ${item.url}`, { item, truncated });
+      return result(`# ${item.title}\n\n${text}${truncated ? '\n\n[truncated at 60,000 characters]' : ''}\n\n${formatCitation(item)}`, { item, truncated });
     }
     case 'search': return yield* knowledgeSearch(input.query!, context);
     case 'fetch': return yield* knowledgeFetch(input.id!, context);
@@ -176,7 +179,7 @@ export const runTool = (name: ToolName, input: ToolInput, context: UpstreamConte
 /** The tools that look one record up by slug or id, the ones with a not-found message: a run of misses from
  *  them is how slugs get guessed, so each reserves a not-found slot when its request is admitted. */
 const LOOKUP_TOOLS: ReadonlySet<string> = new Set(Object.keys(notFound));
-const CONTENT_TYPES = new Set(['article', 'news', 'opinion']);
+const CONTENT_TYPE_SET: ReadonlySet<string> = new Set(CONTENT_TYPES);
 /** What one tool call costs beyond the call itself: a provider profile (get_provider, fetch provider:), a full
  *  content read (get_content, fetch article:, news:, opinion:), and a not-found slot for any lookup. The one
  *  rule both the admission charge and the refund for a call that served nothing use. */
@@ -185,7 +188,7 @@ export const chargeOf = (name: unknown, args: unknown) => {
   const fetched = name === 'fetch' && Predicate.isString(input.id) ? input.id.split(':')[0] : undefined;
   return {
     providerProfiles: name === 'get_provider' || fetched === 'provider' ? 1 : 0,
-    contentReads: name === 'get_content' || (fetched !== undefined && CONTENT_TYPES.has(fetched)) ? 1 : 0,
+    contentReads: name === 'get_content' || (fetched !== undefined && CONTENT_TYPE_SET.has(fetched)) ? 1 : 0,
     lookups: Predicate.isString(name) && LOOKUP_TOOLS.has(name) ? 1 : 0,
   };
 };
@@ -200,7 +203,7 @@ export const callTool = Effect.fn('callTool')(function* (name: string, args: unk
       const outcome = yield* attempt(tool, parsed.data, context);
       // The tools/call handler bypasses the SDK's output validation, so a declared output schema is enforced here:
       // a result that drifts from what tools/list advertises is an internal error, never a silent mismatch.
-      const definition: { description: string; inputSchema: Record<string, z.ZodType>; outputSchema?: Record<string, z.ZodType> } = definitions[tool];
+      const definition: ToolDefinition = definitions[tool];
       const output = definition.outputSchema;
       if (output && !outcome.reply.isError && !z.object(output).strict().safeParse(outcome.reply.structuredContent).success) {
         console.error('output_schema_mismatch', tool);

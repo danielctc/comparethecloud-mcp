@@ -2,6 +2,7 @@ import { Clock, Effect, Option, Predicate, Schema } from 'effect';
 import { createLocalJWKSet, decodeProtectedHeader, errors, jwtVerify, type JSONWebKeySet } from 'jose';
 import type { Env } from '../env';
 import { readUpTo } from './body';
+import { sha256Hex } from './shared';
 
 /**
  * OAuth sign-in for the MCP Worker (plan comparethecloud-mcp-oauth-plan-v1.md section 1, bolt M2; revocation per
@@ -248,10 +249,7 @@ const loadJwks = Effect.fnUntraced(function* (force: boolean, admitJwks?: Admit,
   return jwks ? { keys: jwks } : yield* new AuthUnavailable({});
 });
 
-const sha256 = (token: string) => Effect.promise(async () => {
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(token));
-  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
-});
+const sha256 = (token: string) => Effect.promise(() => sha256Hex(token));
 
 /** Cache an answer from the time it was asked for: under 60 seconds and never past the token's exp. When the
  *  cache is full, expired answers go first; only a cache full of live ones loses its oldest entry. */
