@@ -179,8 +179,8 @@ const serve = async (request: Request, env: Env, ctx: ExecutionContext, admitted
   });
   try {
     const response = await handler(request, env, ctx);
-    // The transport validates the whole request (headers, every message in a batch) before it dispatches
-    // anything, and answers a refusal with a 4xx. A refused request ran no tool, so its charge comes back.
+    // The transport validates the request (headers and JSON-RPC message) before it dispatches anything,
+    // and answers a refusal with a 4xx. A refused request ran no tool, so its charge comes back.
     if (response.status >= 400 && response.status < 500 && dispatched === 0 && usage.toolCalls > 0) {
       ctx.waitUntil(Effect.runPromise(refundQuota(env, caller, usage, reservedAt)));
     }
