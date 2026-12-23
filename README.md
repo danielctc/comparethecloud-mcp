@@ -211,7 +211,7 @@ To revoke a key, print a reviewable set of shell commands:
 node scripts/revoke-key.mjs person@example.com
 ```
 
-This script does not make network calls. The printed commands use remote Wrangler KV to find `email:<lowercase-email>`, retrieve `key:<hash>`, preserve the original registration details and set `status` to `revoked`. Review and run them in your authorised deployment environment. They retain both records and never need the plain key. KV revocations can take time to propagate.
+This script does not make network calls. The printed commands run in a `sh` subshell and use remote Wrangler KV to write `deny:k:<sha256(email)>` first (blocking active, cached and historical orphaned keys even if a record is missing or unreadable), then read every hash recorded at `email:<lowercase-email>` (supporting both legacy single-hash values and JSON hash arrays), retrieve each `key:<hash>`, preserve the original registration details and set `status` to `revoked`. Review and run them in your authorised deployment environment. They retain all key records and never need the plain key. The output also includes the command to remove `deny:k:<sha256(email)>` if the legitimate owner later needs a replacement key (note that any key missing from the list, including older keys or keys issued at the same moment, will work again once the ban is lifted). KV bans and revocations can take a minute or so to spread.
 
 If email delivery fails, the newly issued record is revoked and the user sees an error page without the key. If the KV service itself fails, inspect the affected email mapping and key record before asking the user to retry; a failed cleanup cannot be guaranteed during a storage outage.
 
