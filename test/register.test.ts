@@ -219,6 +219,7 @@ describe('registration', () => {
     ['cross-origin Origin', { Origin: 'https://evil.example' }],
     ['plain HTTP Origin', { Origin: 'http://mcp.comparethecloud.net' }],
     ['null Origin', { Origin: 'null' }],
+    ['null Origin with cross-site Sec-Fetch-Site', { Origin: 'null', 'Sec-Fetch-Site': 'cross-site' }],
     ['cross-site Sec-Fetch-Site without Origin', { 'Sec-Fetch-Site': 'cross-site' }],
     ['same-origin Origin with cross-site Sec-Fetch-Site', { Origin: 'https://mcp.comparethecloud.net', 'Sec-Fetch-Site': 'cross-site' }],
     ['neither Origin nor Sec-Fetch-Site', {}],
@@ -249,6 +250,16 @@ describe('registration', () => {
     const fetch = vi.fn(async () => Response.json({ id: 'email-id' })); vi.stubGlobal('fetch', fetch);
     const request = registrationRequest();
     request.headers.delete('Origin');
+    request.headers.set('Sec-Fetch-Site', 'same-origin');
+    const response = await worker.fetch(request, env, createExecutionContext());
+    expect(response.status).toBe(200);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+  it('accepts registration when Origin is null and Sec-Fetch-Site is same-origin', async () => {
+    const { env } = mockEnv();
+    const fetch = vi.fn(async () => Response.json({ id: 'email-id' })); vi.stubGlobal('fetch', fetch);
+    const request = registrationRequest();
+    request.headers.set('Origin', 'null');
     request.headers.set('Sec-Fetch-Site', 'same-origin');
     const response = await worker.fetch(request, env, createExecutionContext());
     expect(response.status).toBe(200);

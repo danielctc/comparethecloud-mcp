@@ -41,7 +41,7 @@ const readBounded = (request: Request, max: number) => readUpTo(request.body, ma
 );
 const sendFailed = () => new RegistrationError({ status: 500, message: SEND_FAILED });
 
-/** Require a matching Origin header, or Sec-Fetch-Site: same-origin when Origin is absent. */
+/** Require a matching Origin header, or Sec-Fetch-Site: same-origin when Origin is absent or null. */
 const verifyOrigin = Effect.fn('verifyOrigin')(function* (request: Request, env: Env) {
   const allowed = yield* Effect.sync(() => {
     let expected: string;
@@ -53,7 +53,7 @@ const verifyOrigin = Effect.fn('verifyOrigin')(function* (request: Request, env:
     const secFetchSite = request.headers.get('Sec-Fetch-Site')?.trim().toLowerCase() ?? null;
     if (secFetchSite !== null && secFetchSite !== 'same-origin') return false;
     const origin = request.headers.get('Origin');
-    if (origin !== null) return origin === expected;
+    if (origin !== null && origin !== 'null') return origin === expected;
     return secFetchSite === 'same-origin';
   });
   if (!allowed) return yield* new RegistrationError({ status: 403, message: CROSS_ORIGIN });

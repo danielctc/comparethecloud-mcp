@@ -238,8 +238,13 @@ const mcpEndpoint = async (request: Request, env: Env, ctx: ExecutionContext, si
   if (metered instanceof Response) return metered;
   return serve(request, env, ctx, { origin, caller, headers, ...metered });
 };
-const httpsRedirect = (url: URL, env: Env): Response | null => {
-  if (url.protocol !== 'http:' || ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) return null;
+const LOOPBACK_HOSTS = ['localhost', '127.0.0.1', '[::1]'];
+const LOOPBACK_IPS = ['127.0.0.1', '::1', '::ffff:127.0.0.1'];
+const httpsRedirect = (request: Request, url: URL, env: Env): Response | null => {
+  const clientIp = request.headers.get('CF-Connecting-IP');
+  if (url.protocol !== 'http:' || LOOPBACK_HOSTS.includes(url.hostname) || (clientIp !== null && LOOPBACK_IPS.includes(clientIp))) {
+    return null;
+  }
   const target = new URL(`${url.pathname}${url.search}`, env.PUBLIC_ORIGIN);
   target.protocol = 'https:';
   return Response.redirect(target.toString(), 301);
@@ -254,7 +259,7 @@ const route = async (request: Request, env: Env, ctx: ExecutionContext): Promise
     return Response.json({ ok: true, version, upstream: env.SITE_ORIGIN }, { headers: cors });
   }
   if ((path === '/' || path === '/register') && request.method === 'GET') {
-    const redirect = httpsRedirect(url, env);
+    const redirect = httpsRedirect(request, url, env);
     if (redirect) return redirect;
     return path === '/' ? html(landing(env.PUBLIC_ORIGIN, oauthEnabled(env))) : html(registrationForm());
   }
