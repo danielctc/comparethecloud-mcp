@@ -5,7 +5,7 @@ import { QuotaCounter } from '../src/core/quota';
 export function mockEnv() {
   const values = new Map<string, string>();
   const put = vi.fn(async (key: string, value: string, _options?: KVNamespacePutOptions) => { values.set(key, value); });
-  const get = vi.fn(async (key: string, _options?: KVNamespaceGetOptions<undefined>) => values.get(key) ?? null);
+  const get = vi.fn(async (key: string) => values.get(key) ?? null);
   const env: Env = {
     MCP_KEYS: { get, put } as unknown as KVNamespace,
     RL_ANON: { limit: vi.fn(async () => ({ success: true })) },

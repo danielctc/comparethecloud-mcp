@@ -311,23 +311,6 @@ it('re-checks the address deny list in authorise when the pre-read deny check fa
   expect(error).toHaveBeenCalledWith('deny_list_unavailable');
 });
 
-it('passes cacheTtl 60 on every deny-list KV read', async () => {
-  const { values, get, send } = setup();
-  const hash = await Effect.runPromise(hashKey(key));
-  const identity = await Effect.runPromise(hashKey(record.email));
-  values.set(`key:${hash}`, JSON.stringify(record));
-
-  expect((await send(post({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }))).status).toBe(200);
-  expect(get).toHaveBeenCalledWith('deny:ip:192.0.2.20', { cacheTtl: 60 });
-
-  get.mockClear();
-  expect((await send(post({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }, { Authorization: `Bearer ${key}` }))).status).toBe(200);
-  expect(get).toHaveBeenCalledWith('deny:ip:192.0.2.20', { cacheTtl: 60 });
-  expect(get).toHaveBeenCalledWith(`deny:k:${identity}`, { cacheTtl: 60 });
-  // Non-deny reads stay uncached so revocations are seen immediately on miss.
-  expect(get).toHaveBeenCalledWith(`key:${hash}`);
-});
-
 it('skips loading connectors:openai on cold-start authenticated requests that hit the credential cache', async () => {
   const { env, values, get, send } = setup();
   env.OPENAI_CONNECTOR_RANGES_URL = 'https://openai.com/chatgpt-connectors.json';

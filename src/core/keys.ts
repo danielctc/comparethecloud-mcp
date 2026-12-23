@@ -49,15 +49,11 @@ export const generateKey = Effect.sync(() => {
 /** `denyListUnchecked`: the deny list could not be read. The request may go on only if it runs no tool, so a
  *  KV outage does not take down initialise and tools/list, nor let a denied caller call tools. */
 export type AuthDecision = { caller: Caller; status: number; error?: string; denyListUnchecked?: true };
-/** Minimum Cloudflare KV edge cache TTL, so repeat deny checks hit the PoP cache without isolate RAM growth. */
-const DENY_CACHE_TTL_SECONDS = 60;
 /** True when any of the buckets is on the KV deny list. Read on every request, so a ban needs no deploy. */
 /** True or false, or 'unknown' when KV could not be read. That is logged for the alert job, and the caller
  *  decides: only requests that run no tool may go on unchecked (see `denyListUnchecked`). */
 const denied = (env: Env, buckets: readonly string[]) => Effect.forEach(
-  [...new Set(buckets)],
-  bucket => storage(() => env.MCP_KEYS.get(`deny:${bucket}`, { cacheTtl: DENY_CACHE_TTL_SECONDS })),
-  { concurrency: 'unbounded' },
+  [...new Set(buckets)], bucket => storage(() => env.MCP_KEYS.get(`deny:${bucket}`)), { concurrency: 'unbounded' },
 ).pipe(
   Effect.map(entries => entries.some(entry => entry !== null)),
   Effect.catchTag('StorageError', () => Effect.sync(() => { console.error('deny_list_unavailable'); return 'unknown' as const; })),

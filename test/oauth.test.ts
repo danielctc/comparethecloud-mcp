@@ -833,7 +833,7 @@ describe('IP deny list before OAuth and dashboard key verification', () => {
     expect(server.introspections).toHaveLength(0);
     expect(server.jwksFetches).toBe(0);
     expect(env.RL_KEY.limit).not.toHaveBeenCalled();
-    expect(get).toHaveBeenCalledWith('deny:ip:192.0.2.20', { cacheTtl: 60 });
+    expect(get).toHaveBeenCalledWith('deny:ip:192.0.2.20');
   });
 
   it('refuses a banned IP sending a signed JWT after JWKS is cached without calling ctc-auth introspection', async () => {
