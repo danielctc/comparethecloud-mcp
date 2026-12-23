@@ -68,7 +68,7 @@ export const callsIn = (body: string): { usage: Usage; ids: RpcId[]; batch: bool
   return { usage, ids, batch: Array.isArray(parsed) };
 };
 
-class QuotaUnavailable extends Schema.TaggedError<QuotaUnavailable>()('QuotaUnavailable', {}) {}
+export class QuotaUnavailable extends Schema.TaggedError<QuotaUnavailable>()('QuotaUnavailable', {}) {}
 /** Spend a request's usage on the caller's daily counter. Only tool calls touch it; a failure is an error
  *  for the caller to turn into a 503, never a silent pass. */
 export const enforceQuota = Effect.fn('enforceQuota')(function* (env: Env, caller: Caller, usage: Usage): Effect.fn.Return<Verdict, QuotaUnavailable> {

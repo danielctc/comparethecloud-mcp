@@ -10,8 +10,8 @@ export const KeyRecord = Schema.Struct({
   status: Schema.Literals(['active', 'revoked']),
 });
 export type KeyRecord = typeof KeyRecord.Type;
-class StorageError extends Schema.TaggedError<StorageError>()('StorageError', {}) {}
-class CorruptRecord extends Schema.TaggedError<CorruptRecord>()('CorruptRecord', { key: Schema.String }) {}
+export class StorageError extends Schema.TaggedError<StorageError>()('StorageError', {}) {}
+export class CorruptRecord extends Schema.TaggedError<CorruptRecord>()('CorruptRecord', { key: Schema.String }) {}
 export const storage = <A>(operation: () => Promise<A>) => Effect.tryPromise({
   try: operation, catch: () => new StorageError({}),
 });
