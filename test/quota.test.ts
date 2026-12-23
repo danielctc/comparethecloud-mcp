@@ -134,6 +134,8 @@ it.each([
   ['fetch article:', tool('fetch', { id: 'article:x' }), { toolCalls: 1, providerProfiles: 0, contentReads: 1, lookups: 1 }],
   ['fetch opinion:', tool('fetch', { id: 'opinion:x' }), { toolCalls: 1, providerProfiles: 0, contentReads: 1, lookups: 1 }],
   ['tools/list', rpc('tools/list'), { toolCalls: 0, providerProfiles: 0, contentReads: 0, lookups: 0 }],
+  ['resources/read', rpc('resources/read', { uri: 'ctc://llms.txt' }), { toolCalls: 1, providerProfiles: 0, contentReads: 0, lookups: 0 }],
+  ['resources/list', rpc('resources/list'), { toolCalls: 0, providerProfiles: 0, contentReads: 0, lookups: 0 }],
   ['a tools/call with no params', { jsonrpc: '2.0', id: 1, method: 'tools/call' }, { toolCalls: 1, providerProfiles: 0, contentReads: 0, lookups: 0 }],
   ['a batch', [tool('get_provider', { slug: 'a' }), tool('fetch', { id: 'news:b' }), rpc('ping')], { toolCalls: 2, providerProfiles: 1, contentReads: 1, lookups: 2 }],
   ['similar_providers', tool('similar_providers', { slug: 'x' }), { toolCalls: 1, providerProfiles: 0, contentReads: 0, lookups: 1 }],
