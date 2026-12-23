@@ -58,6 +58,10 @@ it.each(['null', 'not an origin', 'ftp://example.test', 'https://example.test/pa
 it.each([
   ['search_providers', { q: '' }],
   ['search_providers', { q: 'x'.repeat(201) }],
+  ['search_providers', { q: 'cloud', category: 'c'.repeat(201) }],
+  ['search_providers', { q: 'cloud', location: 'l'.repeat(201) }],
+  ['list_categories', { query: 'q'.repeat(201) }],
+  ['get_provider', { slug: 'acme/cloud' }],
   ['get_content', { type: 'unknown', slug: 'example' }],
   ['unknown_tool', {}],
 ])('keeps the source note and structured errors for invalid calls to %s', async (name, args) => {
@@ -66,6 +70,33 @@ it.each([
   expect(response.status).toBe(200); expect(data.result.isError).toBe(true);
   expect(data.result.content[0].text.startsWith(SOURCE)).toBe(true);
   expect(data.result.structuredContent.error).toBeDefined(); expect(fetch).not.toHaveBeenCalled();
+});
+
+it('rejects a JSON-RPC batch array with HTTP 400 and JSON-RPC -32600 before calling upstream', async () => {
+  const fetch = vi.fn(); vi.stubGlobal('fetch', fetch);
+  const { env } = mockEnv();
+  const response = await worker.fetch(new Request('https://mcp.comparethecloud.net/mcp', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream',
+      'Mcp-Protocol-Version': '2025-11-25',
+      Host: 'mcp.comparethecloud.net',
+    },
+    body: JSON.stringify([
+      { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'search_providers', arguments: { q: 'cloud' } } },
+      { jsonrpc: '2.0', id: 2, method: 'resources/read', params: { uri: 'ctc://llms.txt' } },
+    ]),
+  }), env, createExecutionContext());
+  expect(response.status).toBe(400);
+  expect(response.headers.get('X-CTC-Tier')).toBe('anonymous');
+  expect(response.headers.get('Access-Control-Allow-Origin')).toBe('*');
+  expect(await response.json()).toEqual({
+    jsonrpc: '2.0',
+    id: null,
+    error: { code: -32600, message: 'Batch requests are not supported.' },
+  });
+  expect(fetch).not.toHaveBeenCalled();
 });
 
 it('advertises company knowledge input and output schemas and read-only annotations', async () => {

@@ -130,11 +130,11 @@ The server reads public endpoints on `www.comparethecloud.net`; it has no databa
 
 Anonymous callers receive 60 requests per minute per IPv4 address or IPv6 /64. [Register for a free key](https://mcp.comparethecloud.net/register) for 600 requests per minute per key, then send `Authorization: Bearer <key>`. An invalid or revoked key returns HTTP 401; a rate-limited request returns HTTP 429 with `Retry-After: 60`. Responses include `X-CTC-Tier` and `X-RateLimit-Policy`.
 
-Tool calls also have daily limits, reset at midnight UTC:
+Tool calls and resource reads also have daily limits, reset at midnight UTC:
 
 | Limit | Anonymous | With a key |
 |---|---|---|
-| Tool calls per day | 2,000 | 10,000 |
+| Tool calls per day (including `resources/read`) | 2,000 | 10,000 |
 | Provider profiles per day (`get_provider`, `fetch` of a `provider:` id) | 30 | 150 |
 | Full content reads per day (`get_content`, `fetch` of an article, news or opinion id) | 300 | 2,000 |
 | Lookups of unpublished listings or content per hour | 30, then tool calls pause for an hour | the same |
