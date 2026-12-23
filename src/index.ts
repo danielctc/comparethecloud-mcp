@@ -32,10 +32,10 @@ const html = (body: string, status = 200) => new Response(body, {
     'Content-Security-Policy': `default-src 'none'; style-src ${PAGE_STYLE_CSP_HASH}; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`,
     'X-Frame-Options': 'DENY', 'Cross-Origin-Opener-Policy': 'same-origin' },
 });
-const tierHeaders = (tier: Tier) => ({ ...cors, 'Cache-Control': 'no-store', 'X-CTC-Tier': tier, 'X-RateLimit-Policy': TIERS[tier].policy });
+const tierHeaders = (tier: Tier) => ({ ...cors, 'Cache-Control': 'no-store, no-transform', 'X-CTC-Tier': tier, 'X-RateLimit-Policy': TIERS[tier].policy });
 const anonymousHeaders = tierHeaders('anonymous');
-/** /auth/mcp also exposes its challenge, so a browser-based client can read where to sign in. /mcp keeps the
- *  shared headers byte for byte. */
+/** /auth/mcp also exposes WWW-Authenticate so a browser-based client can read where to sign in; /mcp uses
+ *  tierHeaders without it. */
 const signInHeaders = (headers: Record<string, string>) =>
   ({ ...headers, 'Access-Control-Expose-Headers': `${cors['Access-Control-Expose-Headers']}, WWW-Authenticate` });
 /** RFC 6750 and RFC 9728: a 401 from /auth/mcp names its metadata, which names ctc-auth. */

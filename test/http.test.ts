@@ -159,11 +159,11 @@ it('applies baseline security headers across API, discovery, MCP, error and stat
 
   const mcp = await worker.fetch(request('/mcp', { method: 'GET' }), env, createExecutionContext());
   assertBaseline(mcp, 'GET /mcp');
-  expect(mcp.headers.get('Cache-Control')).toBe('no-store');
+  expect(mcp.headers.get('Cache-Control')).toBe('no-store, no-transform');
 
   const authMcp = await worker.fetch(request('/auth/mcp', { method: 'POST' }), env, createExecutionContext());
   assertBaseline(authMcp, 'POST /auth/mcp');
-  expect(authMcp.headers.get('Cache-Control')).toBe('no-store');
+  expect(authMcp.headers.get('Cache-Control')).toBe('no-store, no-transform');
 
   const missing = await worker.fetch(request('/missing'), env, createExecutionContext());
   expect(missing.status).toBe(404);
@@ -171,6 +171,31 @@ it('applies baseline security headers across API, discovery, MCP, error and stat
 
   const asset = await worker.fetch(request('/logo.png'), env, createExecutionContext());
   assertBaseline(asset, 'GET /logo.png');
+});
+
+it('preserves no-transform alongside no-store on MCP initialize event streams', async () => {
+  const { env } = mockEnv();
+  const response = await worker.fetch(request('/mcp', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream',
+      'Mcp-Protocol-Version': '2025-11-25',
+      Host: 'mcp.comparethecloud.net',
+    },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'test', version: '1.0.0' } },
+    }),
+  }), env, createExecutionContext());
+
+  expect(response.status).toBe(200);
+  expect(response.headers.get('Content-Type')).toBe('text/event-stream');
+  const cacheControl = response.headers.get('Cache-Control') ?? '';
+  expect(cacheControl).toContain('no-store');
+  expect(cacheControl).toContain('no-transform');
 });
 
 it('aliases GET /logo.png to /logo-512.png when fetching static assets', async () => {
