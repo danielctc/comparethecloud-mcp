@@ -1,3 +1,6 @@
+# One grouped pull request a week for minor and patch updates, not one per package: every one starts CI
+# and, once merged, a publish. A new release waits 7 days first; security updates do not wait.
+# Major versions stay off here and are done by hand. Security updates still open for them.
 version: 2
 updates:
   - package-ecosystem: npm
@@ -5,15 +8,40 @@ updates:
     schedule:
       interval: weekly
       day: monday
-    open-pull-requests-limit: 10
+    open-pull-requests-limit: 5
+    cooldown:
+      default-days: 7
     commit-message:
       prefix: chore(deps)
+    groups:
+      npm-version-updates:
+        applies-to: version-updates
+        patterns: ["*"]
+        # Sign-in, the MCP protocol and the 0.x agents library each come alone, so one of them being
+        # held never blocks the rest.
+        exclude-patterns: ["jose", "agents", "@modelcontextprotocol/server"]
+        update-types: [minor, patch]
+      npm-security-updates:
+        applies-to: security-updates
+        patterns: ["*"]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
       day: monday
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 3
+    cooldown:
+      default-days: 7
     commit-message:
       prefix: chore(ci)
+    groups:
+      actions:
+        patterns: ["*"]
+    ignore:
+      # Also keeps actions/checkout on v4: on Instabox v5 and later can lose its token (aidlc template).
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]

@@ -6,6 +6,7 @@ import { anonymousBucket } from './ip';
 import { checkIpDenied, CorruptRecord, generateKey, hashKey, storage, writeKey, type KeyRecord, type StorageError } from './keys';
 import { QuotaUnavailable } from './limits';
 import type { RegistrationVerdict } from './quota';
+import { EMAIL_PATTERN } from './shared';
 
 const length = (min: number, max: number) => Schema.String.check(Schema.isMinLength(min), Schema.isMaxLength(max));
 const KeyHash = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/));
@@ -20,7 +21,7 @@ const readEmailHashes = Effect.fn('readEmailHashes')(function* (env: Env, key: s
 });
 const Registration = Schema.Struct({
   name: length(2, 80),
-  email: length(3, 254).check(Schema.isPattern(/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/)),
+  email: length(3, 254).check(Schema.isPattern(EMAIL_PATTERN)),
   org: length(0, 200), use: length(10, 500), terms: Schema.Literal(true),
 });
 export class RegistrationError extends Schema.TaggedError<RegistrationError>()('RegistrationError', {

@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import worker from '../src/index';
 import { resetLegacyKeyCache } from '../src/core/keys';
 import { identifyBearer, resetOAuthCaches } from '../src/core/oauth';
+import { sha256Hex } from '../src/core/shared';
 import { CLIENT, dashboardKey, ISSUER, RESOURCE, routeFetch, testAuthServer, USERINFO, type Introspected, type TestAuthServer } from './auth-server';
 import { createExecutionContext, mockEnv } from './helpers';
 
@@ -48,7 +49,6 @@ const rlKeys = (env: ReturnType<typeof mockEnv>['env']) => vi.mocked(env.RL_KEY.
 const authCalls = () => server.handle.mock.calls.length;
 /** Let other requests' timers and I/O run: only Date is ever faked here, so this is real time. */
 const settle = (ms = 50) => new Promise(resolve => setTimeout(resolve, ms));
-const sha256Hex = async (text: string) => Buffer.from(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))).toString('hex');
 
 beforeEach(async () => {
   resetOAuthCaches();
