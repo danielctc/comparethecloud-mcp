@@ -19,18 +19,77 @@ export interface UpstreamContext {
   onSettle?: (settlement: { lookup: boolean; missed: boolean; refund: { providerProfiles: number; contentReads: number } }) => Effect.Effect<void>;
 }
 
-// A service-binding fetch bypasses the Cloudflare edge cache, so GETs are cached here explicitly.
-// The Cache API honours the www Cache-Control header, which is the one place the TTL is decided.
+export interface UpstreamRequestOptions {
+  /** Opt-in edge cache TTL in seconds for read-only POST requests. Mutating POSTs must omit this. */
+  readonly cacheTtlSeconds?: number;
+}
+
+// A service-binding fetch bypasses the Cloudflare edge cache, so GETs and explicit opt-in read-only POSTs
+// are cached here. GETs honour the www Cache-Control header directly; cacheable POSTs preserve upstream
+// Cache-Control when it permits caching and fall back to a short bounded TTL when www omits it.
 const edgeCache = (): Cache | undefined => (globalThis as { caches?: CacheStorage }).caches?.default;
 
-const requestUpstream = Effect.fn('requestUpstream')(function* (
-  context: UpstreamContext, path: string, body?: unknown,
+/** Deterministic JSON serialisation with sorted object keys so equivalent POST bodies share one cache key. */
+const canonicalJson = (value: unknown): string => {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if ('toJSON' in value && typeof (value as { toJSON?: unknown }).toJSON === 'function') {
+    return canonicalJson((value as { toJSON: () => unknown }).toJSON());
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map(item => (item === undefined || typeof item === 'function' || typeof item === 'symbol' ? 'null' : canonicalJson(item))).join(',')}]`;
+  }
+  const entries = Object.entries(value)
+    .filter(([, entry]) => entry !== undefined && typeof entry !== 'function' && typeof entry !== 'symbol')
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return `{${entries.map(([key, entry]) => `${JSON.stringify(key)}:${canonicalJson(entry)}`).join(',')}}`;
+};
+
+const sha256Hex = (text: string) => Effect.promise(async () => {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+});
+
+const cacheDirectives = (header: string | null) =>
+  (header ?? '').split(',').map(part => part.trim().toLowerCase()).filter(Boolean);
+
+const forbidsCaching = (response: Response) => {
+  if (response.headers.has('Set-Cookie')) return true;
+  if ((response.headers.get('Vary') ?? '').split(',').some(token => token.trim() === '*')) return true;
+  return cacheDirectives(response.headers.get('Cache-Control')).some(directive =>
+    directive === 'no-store'
+    || directive === 'private' || directive.startsWith('private=')
+    || directive === 'no-cache' || directive.startsWith('no-cache=')
+    || /^(?:s-)?max-age\s*=\s*0+$/.test(directive),
+  );
+};
+
+const hasPositiveMaxAge = (header: string | null) =>
+  cacheDirectives(header).some(directive => /^(?:s-)?max-age\s*=\s*[1-9]\d*$/.test(directive));
+
+const withCacheControl = (response: Response, value: string) => {
+  const headers = new Headers(response.headers);
+  headers.set('Cache-Control', value);
+  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+};
+
+export const requestUpstream = Effect.fn('requestUpstream')(function* (
+  context: UpstreamContext, path: string, body?: unknown, options?: UpstreamRequestOptions,
 ) {
   const url = new URL(path, context.env.SITE_ORIGIN);
-  const cache = body === undefined ? edgeCache() : undefined;
+  const postCacheTtl = body !== undefined
+    && options?.cacheTtlSeconds !== undefined
+    && Number.isFinite(options.cacheTtlSeconds)
+    && Math.floor(options.cacheTtlSeconds) > 0
+    ? Math.floor(options.cacheTtlSeconds)
+    : undefined;
+  const cache = body === undefined || postCacheTtl !== undefined ? edgeCache() : undefined;
+  const payload = body === undefined ? undefined : postCacheTtl !== undefined ? canonicalJson(body) : JSON.stringify(body);
   // Keyed under this Worker's own hostname on a path it never serves, so an entry can never be confused
   // with the www zone's own CDN cache for the same public URL.
   const cacheKey = new URL(`/__upstream${url.pathname}${url.search}`, context.env.PUBLIC_ORIGIN);
+  if (cache && payload !== undefined) {
+    cacheKey.searchParams.append('post', yield* sha256Hex(payload));
+  }
   const cached = cache ? yield* Effect.promise(() => cache.match(cacheKey).catch(() => undefined)) : undefined;
   if (cached) return { response: cached, remember: () => undefined, forget: () => undefined };
   // Through the service binding: a plain fetch to the same zone would skip the www Worker.
@@ -43,27 +102,35 @@ const requestUpstream = Effect.fn('requestUpstream')(function* (
         'X-CTC-RL-Key': context.bucket,
         ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
       },
-      body: body === undefined ? undefined : JSON.stringify(body),
+      body: payload,
       signal: AbortSignal.timeout(10_000),
       redirect: 'manual',
     }),
     catch: () => new UpstreamError({ status: 0, message: 'Upstream request failed or timed out.' }),
   });
   if (!response.ok) {
+    yield* Effect.promise(() => response.body?.cancel().catch(() => undefined) ?? Promise.resolve());
     return yield* new UpstreamError({ status: response.status, message: `Upstream returned HTTP ${response.status}.` });
   }
   // A success is stored only once the caller has accepted its body: a 200 with the wrong shape (a site
   // mid-deploy, for example) must never be served for the whole TTL. `remember` stores, `forget` discards.
-  const copy = cache ? response.clone() : null;
-  const remember = () => { if (cache && copy) context.waitUntil?.(cache.put(cacheKey, copy).catch(() => undefined)); };
+  const cacheable = cache !== undefined && (postCacheTtl === undefined || !forbidsCaching(response));
+  const copy = cacheable ? response.clone() : null;
+  const remember = () => {
+    if (!cache || !copy) return;
+    const toStore = postCacheTtl !== undefined && !hasPositiveMaxAge(copy.headers.get('Cache-Control'))
+      ? withCacheControl(copy, `public, max-age=${postCacheTtl}`)
+      : copy;
+    context.waitUntil?.(cache.put(cacheKey, toStore).catch(() => undefined));
+  };
   const forget = () => { void copy?.body?.cancel().catch(() => undefined); };
   return { response, remember, forget };
 });
 
 export const upstreamJson = Effect.fn('upstreamJson')(function* <S extends Schema.Constraint>(
-  context: UpstreamContext, path: string, schema: S, body?: unknown,
+  context: UpstreamContext, path: string, schema: S, body?: unknown, options?: UpstreamRequestOptions,
 ) {
-  const { response, remember, forget } = yield* requestUpstream(context, path, body);
+  const { response, remember, forget } = yield* requestUpstream(context, path, body, options);
   const value = yield* Effect.tryPromise({
     try: () => response.json(),
     catch: () => new UpstreamError({ status: 0, message: 'Upstream returned invalid JSON.' }),

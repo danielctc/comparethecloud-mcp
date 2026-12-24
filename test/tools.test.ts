@@ -53,6 +53,58 @@ it('serves GETs from the edge cache and stores only decoded successes there', as
   expect(match).toHaveBeenCalledTimes(4);
   expect(String(put.mock.calls[0]![0])).toBe('https://mcp.comparethecloud.net/__upstream/api/directory/stats');
 });
+it('caches read-only POST tool calls (list_categories, search_providers, search) under hashed synthetic GET keys', async () => {
+  const stored = new Map<string, Response>();
+  const match = vi.fn(async (url: URL) => stored.get(url.href)?.clone());
+  const put = vi.fn(async (url: URL, response: Response) => { stored.set(url.href, response); });
+  vi.stubGlobal('caches', { default: { match, put } });
+  const fetch = vi.fn(async (url: URL) => Response.json(
+    url.pathname === '/api/search-facets' ? fixtures.list_categories
+      : url.pathname === '/api/content/search' ? fixtures.search_content
+        : fixtures.search_providers,
+  ));
+  vi.stubGlobal('fetch', fetch);
+  const pending: Promise<unknown>[] = [];
+  const cached = { ...context(), waitUntil: (p: Promise<unknown>) => { pending.push(p); } };
+
+  // list_categories caches POST /api/search-facets
+  await Effect.runPromise(runTool('list_categories', { facet: 'primary_category', query: 'Cloud' }, cached));
+  await Promise.all(pending);
+  expect(fetch).toHaveBeenCalledTimes(1);
+  const facetKey = put.mock.calls[0]![0] as URL;
+  expect(facetKey.origin).toBe('https://mcp.comparethecloud.net');
+  expect(facetKey.pathname).toBe('/__upstream/api/search-facets');
+  expect(facetKey.searchParams.get('post')).toMatch(/^[a-f0-9]{64}$/);
+  expect((put.mock.calls[0]![1] as Response).headers.get('Cache-Control')).toBe('public, max-age=300');
+
+  fetch.mockClear();
+  const facetHit = await Effect.runPromise(runTool('list_categories', { facet: 'primary_category', query: 'Cloud' }, cached));
+  expect(facetHit.isError).toBeUndefined();
+  expect(fetch).not.toHaveBeenCalled();
+
+  // search_providers caches POST /api/directory/search
+  await Effect.runPromise(runTool('search_providers', { q: 'cloud', category: 'Cloud' }, cached));
+  await Promise.all(pending);
+  expect(fetch).toHaveBeenCalledTimes(1);
+  const searchKey = put.mock.calls[1]![0] as URL;
+  expect(searchKey.pathname).toBe('/__upstream/api/directory/search');
+  expect(searchKey.searchParams.get('post')).toMatch(/^[a-f0-9]{64}$/);
+  expect((put.mock.calls[1]![1] as Response).headers.get('Cache-Control')).toBe('public, max-age=60');
+
+  fetch.mockClear();
+  const searchHit = await Effect.runPromise(runTool('search_providers', { q: 'cloud', category: 'Cloud' }, cached));
+  expect(searchHit.isError).toBeUndefined();
+  expect(fetch).not.toHaveBeenCalled();
+
+  // search caches both its directory POST branch and content GET branch
+  await Effect.runPromise(callTool('search', { query: 'cloud' }, cached));
+  await Promise.all(pending);
+  expect(fetch).toHaveBeenCalledTimes(2);
+  fetch.mockClear();
+  const knowledgeHit = await Effect.runPromise(callTool('search', { query: 'cloud' }, cached));
+  expect(knowledgeHit.isError).toBeUndefined();
+  expect(fetch).not.toHaveBeenCalled();
+});
 it('explains that absence from the directory proves nothing about company existence', async () => {
   vi.stubGlobal('fetch', vi.fn(async () => Response.json({ error: 'not_found' }, { status: 404 })));
   const response = await Effect.runPromise(runTool('get_provider', { slug: 'missing' }, context()));
