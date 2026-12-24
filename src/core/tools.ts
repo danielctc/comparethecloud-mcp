@@ -60,10 +60,13 @@ const fields = (record: Record<string, unknown>) => Object.entries(record)
   .filter(([, value]) => value !== null && value !== undefined)
   .map(([key, value]) => `- ${key}: ${typeof value === 'string' ? value : JSON.stringify(value)}`).join('\n');
 
+const SEARCH_CACHE_TTL_SECONDS = 60;
+const FACET_CACHE_TTL_SECONDS = 300;
+
 const knowledgeSearch = Effect.fn('knowledgeSearch')(function* (query: string, context: UpstreamContext) {
   // Both sources must answer: a failed upstream call is reported, never papered over with partial results.
   const [providers, content] = yield* Effect.all([
-    upstreamJson(context, '/api/directory/search', S.ProviderSearch, { q: query, limit: 10, offset: 0, filter: [] }),
+    upstreamJson(context, '/api/directory/search', S.ProviderSearch, { q: query, limit: 10, offset: 0, filter: [] }, { cacheTtlSeconds: SEARCH_CACHE_TTL_SECONDS }),
     upstreamJson(context, `/api/content/search?${new URLSearchParams({ q: query, limit: '10' })}`, S.ContentSearch),
   ], { concurrency: 2 });
   const results = [
@@ -92,7 +95,7 @@ const execute = Effect.fn('executeTool')(function* (name: ToolName, input: ToolI
       if (input.location) filter.push(filterEq('location_city', input.location));
       const data = yield* upstreamJson(context, '/api/directory/search', S.ProviderSearch, {
         q: input.q, limit: clamp(input.limit, 8, 20), offset: 0, filter,
-      });
+      }, { cacheTtlSeconds: SEARCH_CACHE_TTL_SECONDS });
       return result(`${data.estimatedTotalHits} estimated matches.\n\n${data.hits.map(hit =>
         `- [${oneLine(hit.name)}](${listingUrl(hit.slug)}) — ${oneLine(hit.location ?? hit.location_city)}; ${oneLine(hit.primary_category)}; ${hit.is_verified ? 'verified' : hit.is_claimed ? 'claimed' : hit.pricing_tier ?? 'listed'}\n  ${oneLine(hit.description)}\n  Website: ${hit.url ?? 'Not supplied'}`,
       ).join('\n')}`, { ...data, hits: data.hits.map(summary) });
@@ -111,7 +114,7 @@ const execute = Effect.fn('executeTool')(function* (name: ToolName, input: ToolI
     case 'list_categories': {
       const data = yield* upstreamJson(context, '/api/search-facets', S.Facets, {
         facetName: input.facet ?? 'primary_category', facetQuery: input.query ?? '',
-      });
+      }, { cacheTtlSeconds: FACET_CACHE_TTL_SECONDS });
       return result(data.facetHits.map(hit => `- ${oneLine(hit.value)}: ${hit.count}`).join('\n'), data);
     }
     case 'directory_stats': {
