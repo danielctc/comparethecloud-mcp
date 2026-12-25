@@ -2,7 +2,7 @@ import { Effect, Schema } from 'effect';
 import { version } from '../../package.json';
 import type { Env } from '../env';
 
-export class UpstreamError extends Schema.TaggedError<UpstreamError>()('UpstreamError', {
+class UpstreamError extends Schema.TaggedError<UpstreamError>()('UpstreamError', {
   status: Schema.Number,
   message: Schema.String,
 }) {}

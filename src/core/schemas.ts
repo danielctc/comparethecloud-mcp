@@ -5,7 +5,7 @@ const optionalText = Schema.optional(Schema.NullOr(Schema.String));
 const optionalFlag = Schema.optional(Schema.NullOr(Schema.Boolean));
 const optionalNumber = Schema.optional(Schema.NullOr(Schema.Number));
 
-export const ProviderHit = Schema.Struct({
+const ProviderHit = Schema.Struct({
   name: Schema.String, slug: Schema.String, description: optionalText,
   location: optionalText, location_city: optionalText, primary_category: optionalText,
   categories: Schema.optional(Schema.NullOr(Schema.Array(Schema.String))),
