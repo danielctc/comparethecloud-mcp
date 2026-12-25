@@ -3,7 +3,7 @@ import { createMcpHandler } from 'agents/mcp/server';
 import { Effect, Schema, type Exit } from 'effect';
 import { version } from '../package.json';
 import { SITE_URL, TIERS, type Caller, type Env, type Tier } from './env';
-import { readUpTo, type BodyTooLarge, type BodyUnreadable } from './core/body';
+import { decodeUtf8, readBytesUpTo, type BodyTooLarge, type BodyUnreadable } from './core/body';
 import { connectorRanges } from './core/connectors';
 import type { Cidr } from './core/ip';
 import { authorise, recheck, type AuthDecision } from './core/keys';
@@ -110,33 +110,45 @@ const MAX_REQUEST_BODY_SIZE = 64 * 1024;
 class BatchNotSupported extends Schema.TaggedError<BatchNotSupported>()('BatchNotSupported', {}) {}
 class DenyListUnavailable extends Schema.TaggedError<DenyListUnavailable>()('DenyListUnavailable', {}) {}
 const hasJsonBody = (request: Request) => request.method === 'POST' && isJsonContentType(request.headers.get('Content-Type'));
-/** A JSON POST's body, read to the end from a clone once the caller is admitted, within the upload deadline. The
- *  handler still gets the original. Too large or unreadable is judged in meter. */
-type Body = Exit.Exit<string, BodyTooLarge | BodyUnreadable>;
-const readBody = Effect.fn('readBody')(function* (request: Request): Effect.fn.Return<Body | 'timed_out'> {
-  return yield* (hasJsonBody(request) ? readUpTo(request.clone().body, MAX_REQUEST_BODY_SIZE) : Effect.succeed('')).pipe(
+let cachedPublicOrigin: string | undefined;
+let cachedPublicHostname: string | undefined;
+const publicHostname = (origin: string): string => {
+  if (origin !== cachedPublicOrigin) {
+    cachedPublicHostname = new URL(origin).hostname;
+    cachedPublicOrigin = origin;
+  }
+  return cachedPublicHostname!;
+};
+const EMPTY_BODY = new Uint8Array(0);
+/** A JSON POST's raw body bytes, read once the caller is admitted, within the upload deadline. The handler
+ *  receives a reconstructed Request carrying the exact same bytes and signal so the stream is never cloned.
+ *  Too large or unreadable is judged in meter. */
+type Body = Exit.Exit<Uint8Array, BodyTooLarge | BodyUnreadable>;
+const readBody = Effect.fn('readBody')(function* (request: Request, isJsonPost: boolean): Effect.fn.Return<Body | 'timed_out'> {
+  return yield* (isJsonPost ? readBytesUpTo(request.body, MAX_REQUEST_BODY_SIZE) : Effect.succeed(EMPTY_BODY)).pipe(
     Effect.exit,
     Effect.timeoutOrElse({ duration: UPLOAD_DEADLINE_MS, orElse: () => Effect.succeed('timed_out' as const) }),
   );
 });
 /** Spend this request's tool calls or resource reads on the caller's daily quota. Gives a Response when the
- *  request must not go through, otherwise the time its lookups' not-found slots were reserved at, if any.
- *  JSON-RPC batch arrays are rejected with HTTP 400 before any quota reservation or upstream fetch. Only
- *  tools/call and resources/read spend, so initialise, tools/list and resources/list never touch the counter,
- *  and neither does a body the transport will refuse as not JSON. */
+ *  request must not go through, otherwise the raw body bytes and the time its lookups' not-found slots were
+ *  reserved at, if any. JSON-RPC batch arrays are rejected with HTTP 400 before any quota reservation or
+ *  upstream fetch. Only tools/call and resources/read spend, so initialise, tools/list and resources/list never
+ *  touch the counter, and neither does a body the transport will refuse as not JSON. */
 const meter = Effect.fn('meter')(function* (
   body: Body, env: Env, decision: AuthDecision, headers: Record<string, string>,
-): Effect.fn.Return<Response | { usage: Usage; reservedAt?: number }> {
+): Effect.fn.Return<Response | { bytes: Uint8Array; usage: Usage; reservedAt?: number }> {
   const { caller } = decision;
   const outcome = yield* Effect.gen(function* () {
     // A body too large to read cannot be counted, so it is refused rather than served uncounted.
-    const calls = callsIn(yield* body);
+    const bytes = yield* body;
+    const calls = callsIn(decodeUtf8(bytes));
     // Reject JSON-RPC batch arrays before any Durable Object quota reservation or deny-list check.
     if (calls.batch) return yield* new BatchNotSupported({});
     // With the deny list unreadable, only a request that runs no tool or resource read goes on: any
     // tools/call or resources/read is a 503, as it would be for any other storage failure.
     if (decision.denyListUnchecked && calls.usage.toolCalls > 0) return yield* new DenyListUnavailable({});
-    return { calls, verdict: yield* enforceQuota(env, caller, calls.usage) };
+    return { bytes, calls, verdict: yield* enforceQuota(env, caller, calls.usage) };
   }).pipe(
     Effect.catchTags({
       BodyTooLarge: () => Effect.succeed('too_large' as const),
@@ -153,8 +165,8 @@ const meter = Effect.fn('meter')(function* (
     );
   }
   if (!outcome) return apiError(503, 'service_unavailable', headers);
-  const { calls, verdict } = outcome;
-  if (verdict.ok) return { usage: calls.usage, reservedAt: verdict.reservedAt };
+  const { bytes, calls, verdict } = outcome;
+  if (verdict.ok) return { bytes, usage: calls.usage, reservedAt: verdict.reservedAt };
   // A JSON-RPC error, so an MCP client shows the message; HTTP 429 and Retry-After stay for everything else.
   const error = (id: RpcId | null) => ({ jsonrpc: '2.0', id, error: { code: -32000, message: REFUSALS[verdict.quota].message,
     data: { error: 'quota_exceeded', quota: verdict.quota, retry_after: verdict.retryAfter, contact: REFUSALS[verdict.quota].contact } } });
@@ -163,9 +175,9 @@ const meter = Effect.fn('meter')(function* (
 });
 /** Run an admitted, metered request through the MCP handler. */
 const serve = async (request: Request, env: Env, ctx: ExecutionContext, admitted: {
-  origin: URL | null; caller: Caller; headers: Record<string, string>; usage: Usage; reservedAt?: number;
+  path: string; origin: URL | null; caller: Caller; headers: Record<string, string>; usage: Usage; reservedAt?: number;
 }) => {
-  const { origin, caller, headers, usage, reservedAt } = admitted;
+  const { path, origin, caller, headers, usage, reservedAt } = admitted;
   let dispatched = 0;
   const handler = createMcpHandler(() => createServer({ env, bucket: caller.bucket, waitUntil: promise => ctx.waitUntil(promise),
     onDispatch: () => { dispatched += 1; },
@@ -177,11 +189,11 @@ const serve = async (request: Request, env: Env, ctx: ExecutionContext, admitted
       if (reserved === undefined && !owed) return Effect.void;
       return Effect.sync(() => ctx.waitUntil(Effect.runPromise(settleLookup(env, caller, missed, reserved, owed ? refund : undefined))));
     } }), {
-    route: new URL(request.url).pathname, corsOptions: false,
+    route: path, corsOptions: false,
     maxRequestBodySize: MAX_REQUEST_BODY_SIZE,
     // This public, cookie-free API accepts every valid HTTP(S) browser origin.
     allowedOriginHostnames: origin ? [origin.hostname] : [],
-    allowedHostnames: [new URL(env.PUBLIC_ORIGIN).hostname, 'localhost', '127.0.0.1', '[::1]'],
+    allowedHostnames: [publicHostname(env.PUBLIC_ORIGIN), 'localhost', '127.0.0.1', '[::1]'],
   });
   try {
     const response = await handler(request, env, ctx);
@@ -197,7 +209,7 @@ const serve = async (request: Request, env: Env, ctx: ExecutionContext, admitted
 };
 /** An MCP endpoint: /mcp, open to all, or /auth/mcp, the sign-in address, which never answers without a token.
  *  /auth/mcp adds its challenge to the exposed headers; /mcp keeps the shared ones untouched. */
-const mcpEndpoint = async (request: Request, env: Env, ctx: ExecutionContext, signIn: boolean): Promise<Response> => {
+const mcpEndpoint = async (request: Request, env: Env, ctx: ExecutionContext, path: string, signIn: boolean): Promise<Response> => {
   const routeHeaders = (headers: Record<string, string>) => signIn ? signInHeaders(headers) : headers;
   if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: routeHeaders(anonymousHeaders) });
   // Shape checks first: a malformed Origin is refused before any KV read or rate-limit token is spent.
@@ -226,22 +238,27 @@ const mcpEndpoint = async (request: Request, env: Env, ctx: ExecutionContext, si
   if (refused) return refused;
   const { caller } = admitted;
   const headers = routeHeaders(tierHeaders(caller.tier));
-  const body = await Effect.runPromise(readBody(request));
+  const isJsonPost = hasJsonBody(request);
+  const body = await Effect.runPromise(readBody(request, isJsonPost));
   if (body === 'timed_out') return apiError(408, 'request_timeout', headers);
   // The credential again once the upload is in, so a grant withdrawn or a key revoked while it arrived stops the
   // request before any tool runs. A request with no body had nothing to wait for.
-  const decision = hasJsonBody(request) ? await decide(connectors => recheck(request, env, connectors, admitted, waitUntil)) : admitted;
+  const decision = isJsonPost ? await decide(connectors => recheck(request, env, connectors, admitted, waitUntil)) : admitted;
   if (!decision) return unavailable();
   const refusedAfterUpload = turnedAway(decision);
   if (refusedAfterUpload) return refusedAfterUpload;
   const metered = await Effect.runPromise(meter(body, env, decision, headers));
   if (metered instanceof Response) return metered;
-  return serve(request, env, ctx, { origin, caller, headers, ...metered });
+  const { bytes, usage, reservedAt } = metered;
+  const forwarded = isJsonPost
+    ? new Request(request.url, { method: request.method, headers: request.headers, body: bytes, signal: request.signal })
+    : request;
+  return serve(forwarded, env, ctx, { path, origin, caller, headers, usage, reservedAt });
 };
 const route = async (request: Request, env: Env, ctx: ExecutionContext): Promise<Response> => {
   const path = new URL(request.url).pathname;
   // /auth/mcp exists only with OAuth on; otherwise it is the plain 404 it is today.
-  if (path === '/mcp' || (path === RESOURCE_PATH && oauthEnabled(env))) return mcpEndpoint(request, env, ctx, path === RESOURCE_PATH);
+  if (path === '/mcp' || (path === RESOURCE_PATH && oauthEnabled(env))) return mcpEndpoint(request, env, ctx, path, path === RESOURCE_PATH);
   if (path === '/health' && request.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors });
   if (path === '/health' && request.method === 'GET') {
     return Response.json({ ok: true, version, upstream: env.SITE_ORIGIN }, { headers: cors });
