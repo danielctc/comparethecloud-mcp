@@ -5,7 +5,7 @@ import { version } from '../package.json';
 import { SITE_URL, TIERS, type Caller, type Env, type Tier } from './env';
 import { readUpTo, type BodyTooLarge, type BodyUnreadable } from './core/body';
 import { connectorRanges } from './core/connectors';
-import type { Cidr } from './core/ip';
+import { clientAddress, type CidrPrefixIndex } from './core/ip';
 import { authorise, recheck, type AuthDecision } from './core/keys';
 import { callsIn, CONTACT_URL, enforceQuota, refundQuota, REFUSALS, settleLookup, type RpcId, type Usage } from './core/limits';
 import { METADATA_PATH, metadataUrl, oauthEnabled, protectedResourceMetadata, REQUIRED_SCOPE, RESOURCE_PATH } from './core/oauth';
@@ -206,9 +206,14 @@ const mcpEndpoint = async (request: Request, env: Env, ctx: ExecutionContext, si
   // RFC 6750 3.1: a request with no bearer token, including a Basic or empty header, gets the plain challenge.
   if (signIn && !/^Bearer /i.test(request.headers.get('Authorization') ?? '')) return challenge(env, routeHeaders(anonymousHeaders));
   const waitUntil = (promise: Promise<unknown>) => ctx.waitUntil(promise);
+  const client = clientAddress(request.headers.get('CF-Connecting-IP'));
+  let loadedConnectors: CidrPrefixIndex | undefined;
+  const connectors = Effect.suspend(() => loadedConnectors !== undefined
+    ? Effect.succeed(loadedConnectors)
+    : connectorRanges(env, waitUntil).pipe(Effect.tap(ranges => Effect.sync(() => { loadedConnectors = ranges; }))));
   /** An authorisation step; null when it could not be finished. */
-  const decide = (step: (connectors: readonly Cidr[]) => Effect.Effect<AuthDecision, unknown>) =>
-    Effect.runPromise(connectorRanges(env, waitUntil).pipe(Effect.flatMap(step), Effect.catchCause(() => Effect.succeed(null))));
+  const decide = (step: Effect.Effect<AuthDecision, unknown>) =>
+    Effect.runPromise(step.pipe(Effect.catchCause(() => Effect.succeed(null))));
   // Nothing was verified when authorisation itself failed, so report the anonymous tier.
   const unavailable = () => apiError(503, 'service_unavailable', routeHeaders(anonymousHeaders));
   /** The answer for a caller turned away, or null when it may go on. */
@@ -220,7 +225,7 @@ const mcpEndpoint = async (request: Request, env: Env, ctx: ExecutionContext, si
   };
   // Admission comes from the headers alone (minute rate, deny list, credential), so a caller refused for any of
   // them never has a byte of its upload read.
-  const admitted = await decide(connectors => authorise(request, env, connectors, waitUntil));
+  const admitted = await decide(authorise(request, env, connectors, client, waitUntil));
   if (!admitted) return unavailable();
   const refused = turnedAway(admitted);
   if (refused) return refused;
@@ -230,7 +235,7 @@ const mcpEndpoint = async (request: Request, env: Env, ctx: ExecutionContext, si
   if (body === 'timed_out') return apiError(408, 'request_timeout', headers);
   // The credential again once the upload is in, so a grant withdrawn or a key revoked while it arrived stops the
   // request before any tool runs. A request with no body had nothing to wait for.
-  const decision = hasJsonBody(request) ? await decide(connectors => recheck(request, env, connectors, admitted, waitUntil)) : admitted;
+  const decision = hasJsonBody(request) ? await decide(recheck(request, env, connectors, admitted, client, waitUntil)) : admitted;
   if (!decision) return unavailable();
   const refusedAfterUpload = turnedAway(decision);
   if (refusedAfterUpload) return refusedAfterUpload;

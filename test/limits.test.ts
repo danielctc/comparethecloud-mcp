@@ -311,6 +311,51 @@ it('re-checks the address deny list in authorise when the pre-read deny check fa
   expect(error).toHaveBeenCalledWith('deny_list_unavailable');
 });
 
+it('skips loading connectors:openai on cold-start authenticated requests that hit the credential cache', async () => {
+  const { env, values, get, send } = setup();
+  env.OPENAI_CONNECTOR_RANGES_URL = 'https://openai.com/chatgpt-connectors.json';
+  values.set('connectors:openai', JSON.stringify({ fetchedAt: Date.parse('2026-11-13T18:00:00Z'), prefixes: ['100.31.168.162/32'] }));
+  const hash = await Effect.runPromise(hashKey(key));
+  values.set(`key:${hash}`, JSON.stringify(record));
+  const keyed = { Authorization: `Bearer ${key}` };
+
+  // Warm the legacy key cache once, then reset the connector cache to simulate a cold connector isolate.
+  expect((await send(post({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }, keyed))).status).toBe(200);
+  resetConnectorCache();
+  get.mockClear();
+
+  expect((await send(post({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }, keyed))).status).toBe(200);
+  expect(get.mock.calls.map(([kvKey]) => kvKey)).not.toContain('connectors:openai');
+});
+
+it('loads connectors lazily on uncached legacy key lookups so connector IPs keep connector metering', async () => {
+  const { env, values, get, send } = setup();
+  env.OPENAI_CONNECTOR_RANGES_URL = 'https://openai.com/chatgpt-connectors.json';
+  values.set('connectors:openai', JSON.stringify({ fetchedAt: Date.parse('2026-11-13T18:00:00Z'), prefixes: ['100.31.168.162/32'] }));
+  const forged = `ctc_${'q'.repeat(40)}`;
+
+  const response = await send(post({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }, {
+    Authorization: `Bearer ${forged}`,
+    'CF-Connecting-IP': '100.31.168.162',
+  }));
+  expect(response.status).toBe(401);
+  expect(get.mock.calls.map(([kvKey]) => kvKey)).toContain('connectors:openai');
+  expect(env.RL_KEY.limit).toHaveBeenCalledWith({ key: 'key:ip:100.31.168.162' });
+  expect(env.RL_ANON.limit).not.toHaveBeenCalled();
+});
+
+it('parses CF-Connecting-IP at most once across authorise and recheck on authenticated JSON POSTs', async () => {
+  const { values, send } = setup();
+  const hash = await Effect.runPromise(hashKey(key));
+  values.set(`key:${hash}`, JSON.stringify(record));
+
+  const request = post({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }, { Authorization: `Bearer ${key}` });
+  const headerGet = vi.spyOn(request.headers, 'get');
+  expect((await send(request)).status).toBe(200);
+  const ipReads = headerGet.mock.calls.filter(([name]) => name.toLowerCase() === 'cf-connecting-ip');
+  expect(ipReads).toHaveLength(1);
+});
+
 it.each([
   ['a multi-call batch', [message('get_provider', { slug: 'example' }, 1), message('get_provider', { slug: 'example' }, 2)]],
   ['a single-item batch', [message('search_providers', { q: 'cloud' }, 1)]],
