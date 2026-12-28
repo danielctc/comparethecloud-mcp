@@ -48,7 +48,14 @@ export const generateKey = Effect.sync(() => {
 
 /** `denyListUnchecked`: the deny list could not be read. The request may go on only if it runs no tool, so a
  *  KV outage does not take down initialise and tools/list, nor let a denied caller call tools. */
-export type AuthDecision = { caller: Caller; status: number; error?: string; denyListUnchecked?: true };
+export type AuthDecision = {
+  caller: Caller;
+  status: number;
+  error?: string;
+  denyListUnchecked?: true;
+  address: string;
+  addressLimits: LimitProfile;
+};
 /** True when any of the buckets is on the KV deny list. Read on every request, so a ban needs no deploy. */
 /** True or false, or 'unknown' when KV could not be read. That is logged for the alert job, and the caller
  *  decides: only requests that run no tool may go on unchecked (see `denyListUnchecked`). */
@@ -148,10 +155,11 @@ export const authorise = Effect.fn('authorise')(function* (request: Request, env
   const caller: Caller = header !== null
     ? { tier: 'registered', limits: 'registered', bucket: '' }
     : { tier: 'anonymous', limits: addressLimits, bucket: address };
+  const base = { caller, address, addressLimits };
   let addressChecked = false;
   if (header !== null) {
     const credential = yield* credentialBucket(env, header, { address, addressLimits }, true, waitUntil);
-    if ('status' in credential) return { caller, ...credential };
+    if ('status' in credential) return { ...base, ...credential };
     caller.bucket = credential.bucket;
     addressChecked = credential.addressChecked === true;
   }
@@ -159,19 +167,29 @@ export const authorise = Effect.fn('authorise')(function* (request: Request, env
   // KV read per request. The address deny entry also covers keyed callers.
   const limiter = env[QUOTAS[caller.limits].binding];
   const rate = yield* storage(() => limiter.limit({ key: caller.bucket }));
-  if (!rate.success) return { caller, status: 429, error: 'rate_limited' };
+  if (!rate.success) return { ...base, status: 429, error: 'rate_limited' };
   const deny = yield* denied(env, addressChecked ? [caller.bucket] : [caller.bucket, address]);
-  if (deny === true) return { caller, status: 403, error: 'denied' };
-  return deny === 'unknown' ? { caller, status: 200, denyListUnchecked: true } : { caller, status: 200 };
+  if (deny === true) return { ...base, status: 403, error: 'denied' };
+  return deny === 'unknown' ? { ...base, status: 200, denyListUnchecked: true } : { ...base, status: 200 };
 });
-/** An admitted caller's credential, checked again once its upload has arrived, so a grant withdrawn or a key revoked
- *  while the body came in is refused before any tool runs. Only the credential: the minute rate and the deny list
- *  were settled on admission, and spending the rate again would charge the caller twice. A JWT's re-check is
- *  normally an introspection cache hit. */
-export const recheck = Effect.fn('recheck')(function* (request: Request, env: Env, connectors: readonly Cidr[], admitted: AuthDecision, waitUntil?: WaitUntil): Effect.fn.Return<AuthDecision, StorageError | AuthUnavailable> {
+/** Default upload duration at or above which an authenticated JSON POST runs post-upload credential recheck. */
+export const DEFAULT_RECHECK_THRESHOLD_MS = 1_000;
+/** Upload duration threshold in milliseconds, falling back to the default when unset or invalid. */
+export const recheckThreshold = (env: Env): number => {
+  const raw = env.RECHECK_THRESHOLD_MS;
+  if (raw === undefined || raw.trim() === '') return DEFAULT_RECHECK_THRESHOLD_MS;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : DEFAULT_RECHECK_THRESHOLD_MS;
+};
+/** An admitted caller's credential, checked again once a slow upload has arrived, so a grant withdrawn or a key
+ *  revoked while the body came in is refused before any tool runs. Only the credential is rechecked: the minute
+ *  rate, deny list and address classification were settled on admission, and spending the rate again would charge
+ *  the caller twice. */
+export const recheck = Effect.fn('recheck')(function* (request: Request, env: Env, admitted: AuthDecision, waitUntil?: WaitUntil): Effect.fn.Return<AuthDecision, StorageError | AuthUnavailable> {
   const header = request.headers.get('Authorization');
   if (header === null) return admitted;
-  const credential = yield* credentialBucket(env, header, addressOf(request, connectors), false, waitUntil);
-  if ('status' in credential) return { caller: admitted.caller, ...credential };
-  return credential.bucket === admitted.caller.bucket ? admitted : { caller: admitted.caller, ...invalid };
+  const credential = yield* credentialBucket(env, header, { address: admitted.address, addressLimits: admitted.addressLimits }, false, waitUntil);
+  const base = { caller: admitted.caller, address: admitted.address, addressLimits: admitted.addressLimits };
+  if ('status' in credential) return { ...base, ...credential };
+  return credential.bucket === admitted.caller.bucket ? admitted : { ...base, ...invalid };
 });

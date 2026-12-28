@@ -1,12 +1,11 @@
 import { isJsonContentType } from '@modelcontextprotocol/server';
 import { createMcpHandler } from 'agents/mcp/server';
-import { Effect, Schema, type Exit } from 'effect';
+import { Clock, Effect, Exit, Schema } from 'effect';
 import { version } from '../package.json';
 import { SITE_URL, TIERS, type Caller, type Env, type Tier } from './env';
 import { readUpTo, type BodyTooLarge, type BodyUnreadable } from './core/body';
 import { connectorRanges } from './core/connectors';
-import type { Cidr } from './core/ip';
-import { authorise, recheck, type AuthDecision } from './core/keys';
+import { authorise, recheck, recheckThreshold, type AuthDecision } from './core/keys';
 import { callsIn, CONTACT_URL, enforceQuota, refundQuota, REFUSALS, settleLookup, type RpcId, type Usage } from './core/limits';
 import { METADATA_PATH, metadataUrl, oauthEnabled, protectedResourceMetadata, REQUIRED_SCOPE, RESOURCE_PATH } from './core/oauth';
 import { registerSafely } from './core/registration';
@@ -110,12 +109,19 @@ const MAX_REQUEST_BODY_SIZE = 64 * 1024;
 class BatchNotSupported extends Schema.TaggedError<BatchNotSupported>()('BatchNotSupported', {}) {}
 class DenyListUnavailable extends Schema.TaggedError<DenyListUnavailable>()('DenyListUnavailable', {}) {}
 const hasJsonBody = (request: Request) => request.method === 'POST' && isJsonContentType(request.headers.get('Content-Type'));
-/** A JSON POST's body, read to the end from a clone once the caller is admitted, within the upload deadline. The
- *  handler still gets the original. Too large or unreadable is judged in meter. */
+/** A JSON POST's body, read to the end from a clone once the caller is admitted, within the upload deadline, along
+ *  with the elapsed upload duration measured on the Effect clock. The handler still gets the original. Too large or
+ *  unreadable is judged in meter. */
 type Body = Exit.Exit<string, BodyTooLarge | BodyUnreadable>;
-const readBody = Effect.fn('readBody')(function* (request: Request): Effect.fn.Return<Body | 'timed_out'> {
-  return yield* (hasJsonBody(request) ? readUpTo(request.clone().body, MAX_REQUEST_BODY_SIZE) : Effect.succeed('')).pipe(
-    Effect.exit,
+type Upload = { body: Body; elapsedMs: number } | 'timed_out';
+const readBody = Effect.fn('readBody')(function* (request: Request): Effect.fn.Return<Upload> {
+  return yield* Effect.gen(function* () {
+    if (!hasJsonBody(request)) return { body: Exit.succeed(''), elapsedMs: 0 };
+    const startedAt = yield* Clock.currentTimeMillis;
+    const body = yield* Effect.exit(Effect.suspend(() => readUpTo(request.clone().body, MAX_REQUEST_BODY_SIZE)));
+    const finishedAt = yield* Clock.currentTimeMillis;
+    return { body, elapsedMs: Math.max(0, finishedAt - startedAt) };
+  }).pipe(
     Effect.timeoutOrElse({ duration: UPLOAD_DEADLINE_MS, orElse: () => Effect.succeed('timed_out' as const) }),
   );
 });
@@ -197,7 +203,7 @@ const serve = async (request: Request, env: Env, ctx: ExecutionContext, admitted
 };
 /** An MCP endpoint: /mcp, open to all, or /auth/mcp, the sign-in address, which never answers without a token.
  *  /auth/mcp adds its challenge to the exposed headers; /mcp keeps the shared ones untouched. */
-const mcpEndpoint = async (request: Request, env: Env, ctx: ExecutionContext, signIn: boolean): Promise<Response> => {
+export const mcpEndpoint = Effect.fn('mcpEndpoint')(function* (request: Request, env: Env, ctx: ExecutionContext, signIn: boolean): Effect.fn.Return<Response> {
   const routeHeaders = (headers: Record<string, string>) => signIn ? signInHeaders(headers) : headers;
   if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: routeHeaders(anonymousHeaders) });
   // Shape checks first: a malformed Origin is refused before any KV read or rate-limit token is spent.
@@ -207,8 +213,7 @@ const mcpEndpoint = async (request: Request, env: Env, ctx: ExecutionContext, si
   if (signIn && !/^Bearer /i.test(request.headers.get('Authorization') ?? '')) return challenge(env, routeHeaders(anonymousHeaders));
   const waitUntil = (promise: Promise<unknown>) => ctx.waitUntil(promise);
   /** An authorisation step; null when it could not be finished. */
-  const decide = (step: (connectors: readonly Cidr[]) => Effect.Effect<AuthDecision, unknown>) =>
-    Effect.runPromise(connectorRanges(env, waitUntil).pipe(Effect.flatMap(step), Effect.catchCause(() => Effect.succeed(null))));
+  const runAuth = (step: Effect.Effect<AuthDecision, unknown>) => step.pipe(Effect.catchCause(() => Effect.succeed(null)));
   // Nothing was verified when authorisation itself failed, so report the anonymous tier.
   const unavailable = () => apiError(503, 'service_unavailable', routeHeaders(anonymousHeaders));
   /** The answer for a caller turned away, or null when it may go on. */
@@ -220,28 +225,30 @@ const mcpEndpoint = async (request: Request, env: Env, ctx: ExecutionContext, si
   };
   // Admission comes from the headers alone (minute rate, deny list, credential), so a caller refused for any of
   // them never has a byte of its upload read.
-  const admitted = await decide(connectors => authorise(request, env, connectors, waitUntil));
+  const admitted = yield* runAuth(connectorRanges(env, waitUntil).pipe(Effect.flatMap(connectors => authorise(request, env, connectors, waitUntil))));
   if (!admitted) return unavailable();
   const refused = turnedAway(admitted);
   if (refused) return refused;
   const { caller } = admitted;
   const headers = routeHeaders(tierHeaders(caller.tier));
-  const body = await Effect.runPromise(readBody(request));
-  if (body === 'timed_out') return apiError(408, 'request_timeout', headers);
-  // The credential again once the upload is in, so a grant withdrawn or a key revoked while it arrived stops the
-  // request before any tool runs. A request with no body had nothing to wait for.
-  const decision = hasJsonBody(request) ? await decide(connectors => recheck(request, env, connectors, admitted, waitUntil)) : admitted;
+  const upload = yield* readBody(request);
+  if (upload === 'timed_out') return apiError(408, 'request_timeout', headers);
+  // Recheck the credential only when an authenticated JSON upload meets or exceeds the duration threshold, so a
+  // grant withdrawn or a key revoked during a slow upload stops the request before any tool runs while fast
+  // uploads, anonymous callers and bodyless requests skip duplicate lookups.
+  const needsRecheck = hasJsonBody(request) && request.headers.get('Authorization') !== null && upload.elapsedMs >= recheckThreshold(env);
+  const decision = needsRecheck ? yield* runAuth(recheck(request, env, admitted, waitUntil)) : admitted;
   if (!decision) return unavailable();
   const refusedAfterUpload = turnedAway(decision);
   if (refusedAfterUpload) return refusedAfterUpload;
-  const metered = await Effect.runPromise(meter(body, env, decision, headers));
+  const metered = yield* meter(upload.body, env, decision, headers);
   if (metered instanceof Response) return metered;
-  return serve(request, env, ctx, { origin, caller, headers, ...metered });
-};
+  return yield* Effect.promise(() => serve(request, env, ctx, { origin, caller, headers, ...metered }));
+});
 const route = async (request: Request, env: Env, ctx: ExecutionContext): Promise<Response> => {
   const path = new URL(request.url).pathname;
   // /auth/mcp exists only with OAuth on; otherwise it is the plain 404 it is today.
-  if (path === '/mcp' || (path === RESOURCE_PATH && oauthEnabled(env))) return mcpEndpoint(request, env, ctx, path === RESOURCE_PATH);
+  if (path === '/mcp' || (path === RESOURCE_PATH && oauthEnabled(env))) return Effect.runPromise(mcpEndpoint(request, env, ctx, path === RESOURCE_PATH));
   if (path === '/health' && request.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors });
   if (path === '/health' && request.method === 'GET') {
     return Response.json({ ok: true, version, upstream: env.SITE_ORIGIN }, { headers: cors });

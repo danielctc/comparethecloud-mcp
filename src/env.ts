@@ -27,6 +27,8 @@ export interface Env {
   /** The Worker's own ctc-auth client, used only to introspect tokens (CT-5). */
   CTC_MCP_CLIENT_ID?: string;
   CTC_MCP_CLIENT_SECRET?: string;
+  /** Minimum JSON POST upload duration (ms) before post-upload credential recheck runs. Defaults to 1,000 ms. */
+  RECHECK_THRESHOLD_MS?: string;
 }
 
 /** Public site; every upstream URL and every link in tool output derives from it. */
