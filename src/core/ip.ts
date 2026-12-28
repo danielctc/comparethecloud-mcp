@@ -1,5 +1,5 @@
 /** An address as a number: 32 bits for IPv4, 128 for IPv6. IPv4-mapped IPv6 addresses read as IPv4. */
-export interface Address { version: 4 | 6; value: bigint }
+interface Address { version: 4 | 6; value: bigint }
 export interface Cidr { version: 4 | 6; network: bigint; bits: number }
 
 const WIDTH = { 4: 32, 6: 128 } as const;
