@@ -367,3 +367,25 @@ it('aliases GET /logo.png to /logo-512.png when fetching static assets', async (
   const forwarded = vi.mocked(env.ASSETS.fetch).mock.calls[0]![0] as Request;
   expect(new URL(forwarded.url).pathname).toBe('/logo-512.png');
 });
+
+it.each(['/', '/register'])('redirects plain HTTP GET %s to HTTPS', async path => {
+  const { env } = mockEnv();
+  const response = await worker.fetch(new Request(`http://mcp.comparethecloud.net${path}`, {
+    headers: { 'CF-Connecting-IP': '192.0.2.1' },
+  }), env, createExecutionContext());
+  expect(response.status).toBe(301);
+  expect(response.headers.get('Location')).toBe(`https://mcp.comparethecloud.net${path}`);
+});
+
+it.each([
+  ['/', '127.0.0.1'],
+  ['/register', '127.0.0.1'],
+  ['/', '::1'],
+  ['/register', '::1'],
+])('does not redirect plain HTTP GET %s when CF-Connecting-IP is loopback (%s) in local dev', async (path, ip) => {
+  const { env } = mockEnv();
+  const response = await worker.fetch(new Request(`http://mcp.comparethecloud.net${path}`, {
+    headers: { 'CF-Connecting-IP': ip },
+  }), env, createExecutionContext());
+  expect(response.status).toBe(200);
+});

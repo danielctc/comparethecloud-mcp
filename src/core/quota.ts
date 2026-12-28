@@ -19,6 +19,9 @@ const State = Schema.Struct({
 });
 type State = typeof State.Type;
 interface Decision { state: State; verdict: Verdict }
+const RegistrationState = Schema.Struct({ count: Schema.Number, expiresAt: Schema.Number });
+export type RegistrationVerdict = { ok: true } | { ok: false; retryAfter: number };
+interface RegistrationDecision { expiresAt: number; verdict: RegistrationVerdict }
 type Storage = Pick<DurableObjectStorage, 'kv' | 'deleteAll' | 'getAlarm' | 'setAlarm'>;
 interface AlarmCache {
   /** Cached alarm timestamp in ms; `undefined` before first load, `null` when no alarm is scheduled. */
@@ -28,6 +31,7 @@ interface AlarmCache {
 }
 
 const decodeState = Schema.decodeUnknownOption(State);
+const decodeRegistration = Schema.decodeUnknownOption(RegistrationState);
 const dayOf = (now: number) => Math.floor(now / DAY_MS);
 const seconds = (ms: number) => Math.max(1, Math.ceil(ms / 1_000));
 /** The stored state brought up to `now`: a new day zeroes the daily counters and misses older than an hour
@@ -42,6 +46,11 @@ const current = (storage: Storage, now: number): State => {
  *  its last reservation. */
 const expiry = (state: State) => Math.max((state.day + 1) * DAY_MS, state.blockedUntil,
   ...state.misses.map(at => at + WINDOW_MS), ...state.pending.map(at => at + PENDING_MS));
+const nextExpiry = (storage: Storage) => {
+  const storedState = Option.getOrUndefined(decodeState(storage.kv.get('state')));
+  const storedRegistration = Option.getOrUndefined(decodeRegistration(storage.kv.get('registration')));
+  return Math.max(storedState ? expiry(storedState) : 0, storedRegistration ? storedRegistration.expiresAt : 0);
+};
 /** Coarse cleanup target for request paths: UTC midnight or an active block. Rolling miss and reservation
  *  windows near midnight are left for `cleanup` to follow up on, avoiding alarm churn on every request. */
 const cleanupTarget = (state: State) => Math.max((state.day + 1) * DAY_MS, state.blockedUntil);
@@ -68,8 +77,8 @@ const writeAlarm = Effect.fn('writeAlarm')(function* (storage: Storage, cache: A
 });
 /** Every identity gets a Durable Object, and one-off addresses are most of them, so each one clears itself.
  *  Cache the scheduled alarm timestamp in memory and advance it monotonically to avoid per-request alarm I/O. */
-const scheduleCleanup = Effect.fn('scheduleCleanup')(function* (storage: Storage, cache: AlarmCache, state: State) {
-  const at = cleanupTarget(state);
+const scheduleCleanup = Effect.fn('scheduleCleanup')(function* (storage: Storage, cache: AlarmCache, at: number) {
+  if (at <= 0) return;
   if (cache.at === undefined) yield* loadAlarm(storage, cache);
   if (cache.at !== null && cache.at !== undefined && cache.at >= at) return;
   yield* writeAlarm(storage, cache, at);
@@ -110,7 +119,7 @@ const consume = Effect.fn('QuotaCounter.consume')(function* (storage: Storage, c
     storage.kv.put('state', next);
     return { state: next, verdict: reserving ? { ok: true, reservedAt: now } : { ok: true } };
   });
-  if (verdict.ok) yield* scheduleCleanup(storage, cache, state);
+  if (verdict.ok) yield* scheduleCleanup(storage, cache, cleanupTarget(state));
   return verdict;
 });
 
@@ -134,7 +143,7 @@ const settleLookup = Effect.fn('QuotaCounter.settleLookup')(function* (storage: 
     storage.kv.put('state', next);
     return next;
   });
-  yield* scheduleCleanup(storage, cache, state);
+  yield* scheduleCleanup(storage, cache, cleanupTarget(state));
 });
 
 /** Give back what a request spent when the transport refused it before running any tool. */
@@ -151,16 +160,27 @@ const refund = Effect.fn('QuotaCounter.refund')(function* (storage: Storage, usa
   });
 });
 
+const consumeRegistration = Effect.fn('QuotaCounter.consumeRegistration')(function* (storage: Storage, cache: AlarmCache, windowMs: number, limit: number) {
+  const now = yield* Clock.currentTimeMillis;
+  // Read, decide and write with no await in between: synchronous kv storage serialises concurrent callers.
+  const { expiresAt, verdict } = yield* Effect.sync((): RegistrationDecision => {
+    const stored = Option.getOrUndefined(decodeRegistration(storage.kv.get('registration')));
+    const active = stored && stored.expiresAt > now ? stored : { count: 0, expiresAt: now + windowMs };
+    if (active.count >= limit) return { expiresAt: active.expiresAt, verdict: { ok: false, retryAfter: seconds(active.expiresAt - now) } };
+    storage.kv.put('registration', { count: active.count + 1, expiresAt: active.expiresAt });
+    return { expiresAt: active.expiresAt, verdict: { ok: true } };
+  });
+  if (verdict.ok) yield* scheduleCleanup(storage, cache, expiresAt);
+  return verdict;
+});
+
 const cleanup = Effect.fn('QuotaCounter.alarm')(function* (storage: Storage, cache: AlarmCache) {
   const now = yield* Clock.currentTimeMillis;
-  const stored = Option.getOrUndefined(decodeState(storage.kv.get('state')));
+  const at = nextExpiry(storage);
   // The alarm that invoked this handler has fired, so clear the cached timestamp before rescheduling or deleting.
   cache.at = null;
   cache.loading = null;
-  if (stored) {
-    const at = expiry(stored);
-    if (at > now) return yield* writeAlarm(storage, cache, at);
-  }
+  if (at > now) return yield* writeAlarm(storage, cache, at);
   yield* Effect.promise(() => storage.deleteAll()).pipe(
     Effect.tapCause(() => Effect.sync(() => {
       if (cache.at === null) cache.at = undefined;
@@ -168,11 +188,14 @@ const cleanup = Effect.fn('QuotaCounter.alarm')(function* (storage: Storage, cac
   );
 });
 
-/** Daily quota and not-found counter for one caller bucket (`ip:`, `k:` and later `u:`), addressed by name. */
+/** Daily quota and not-found counter for one caller bucket (`ip:`, `k:`, `u:`, `reg:ip:`, `reg:email:`), addressed by name. */
 export class QuotaCounter extends DurableObject<Env> {
   private readonly alarmCache: AlarmCache = { at: undefined, loading: null };
   consume(usage: Usage, quota: Quota): Promise<Verdict> {
     return Effect.runPromise(consume(this.ctx.storage, this.alarmCache, usage, quota));
+  }
+  consumeRegistration(windowMs: number, limit: number): Promise<RegistrationVerdict> {
+    return Effect.runPromise(consumeRegistration(this.ctx.storage, this.alarmCache, windowMs, limit));
   }
   settleLookup(missed: boolean, quota: Quota, reservedAt?: number, refund?: Refund): Promise<void> {
     return Effect.runPromise(settleLookup(this.ctx.storage, this.alarmCache, missed, quota, reservedAt, refund));
