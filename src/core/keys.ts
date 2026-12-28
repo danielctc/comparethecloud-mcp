@@ -16,6 +16,15 @@ export class CorruptRecord extends Schema.TaggedError<CorruptRecord>()('CorruptR
 export const storage = <A>(operation: () => Promise<A>) => Effect.tryPromise({
   try: operation, catch: () => new StorageError({}),
 });
+const jsonDecoders = new WeakMap<object, (input: unknown) => Effect.Effect<unknown, unknown>>();
+const jsonDecoderFor = <S extends Schema.Top>(schema: S) => {
+  let decode = jsonDecoders.get(schema);
+  if (!decode) {
+    decode = Schema.decodeUnknownEffect(Schema.fromJsonString(schema)) as (input: unknown) => Effect.Effect<unknown, unknown>;
+    jsonDecoders.set(schema, decode);
+  }
+  return decode as (input: unknown) => Effect.Effect<S['Type'], Schema.SchemaError, S['DecodingServices']>;
+};
 export const hashKey = Effect.fn('hashKey')(function* (key: string) {
   return yield* storage(() => sha256Hex(key));
 });
@@ -23,7 +32,7 @@ export const hashKey = Effect.fn('hashKey')(function* (key: string) {
 export const readJson = Effect.fn('readJson')(function* <S extends Schema.Top>(env: Env, key: string, schema: S) {
   const raw = yield* storage(() => env.MCP_KEYS.get(key));
   if (raw === null) return null;
-  return yield* Schema.decodeUnknownEffect(Schema.fromJsonString(schema))(raw).pipe(
+  return yield* jsonDecoderFor(schema)(raw).pipe(
     Effect.mapError(() => new CorruptRecord({ key })),
   );
 });

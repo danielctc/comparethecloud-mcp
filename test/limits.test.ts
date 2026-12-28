@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { Effect } from 'effect';
 import worker from '../src/index';
+import { readBytesUpTo, readUpTo } from '../src/core/body';
 import { hashKey, resetLegacyKeyCache, type KeyRecord } from '../src/core/keys';
 import { CONSULTANT_URL, CONTACT_URL } from '../src/core/limits';
 import { resetConnectorCache } from '../src/core/connectors';
@@ -311,6 +312,34 @@ it('re-checks the address deny list in authorise when the pre-read deny check fa
   expect(error).toHaveBeenCalledWith('deny_list_unavailable');
 });
 
+const streamOf = (chunks: Uint8Array[]) => new ReadableStream<Uint8Array>({
+  start(controller) {
+    for (const chunk of chunks) controller.enqueue(chunk);
+    controller.close();
+  },
+});
+
+it('decodes empty, single-chunk and multi-chunk UTF-8 streams in readUpTo', async () => {
+  const utf8 = new TextEncoder();
+  expect(await Effect.runPromise(readUpTo(null, 64))).toBe('');
+  expect(await Effect.runPromise(readUpTo(streamOf([]), 64))).toBe('');
+  // Single-chunk subarray view verifies zero-copy decoding respects byteOffset and byteLength.
+  const padded = utf8.encode('xx{"text":"café 😀"}yy');
+  const slice = padded.subarray(2, padded.byteLength - 2);
+  expect(await Effect.runPromise(readUpTo(streamOf([slice]), 64))).toBe('{"text":"café 😀"}');
+  // Multi-chunk stream split right through the 4-byte emoji UTF-8 sequence.
+  const emojiBytes = utf8.encode('{"emoji":"😀"}');
+  const split = emojiBytes.indexOf(0xf0) + 2;
+  const multi = streamOf([emojiBytes.subarray(0, split), emojiBytes.subarray(split)]);
+  expect(await Effect.runPromise(readUpTo(multi, 64))).toBe('{"emoji":"😀"}');
+  // Exceeding the byte cap fails with BodyTooLarge.
+  const failed = await Effect.runPromise(Effect.flip(readUpTo(streamOf([utf8.encode('12345'), utf8.encode('6')]), 5)));
+  expect(failed._tag).toBe('BodyTooLarge');
+  // readBytesUpTo returns the original raw bytes intact (including double BOMs and invalid UTF-8).
+  const raw = new Uint8Array([0xef, 0xbb, 0xbf, 0xef, 0xbb, 0xbf, 0x80, 0x7b, 0x7d]);
+  expect(await Effect.runPromise(readBytesUpTo(streamOf([raw.subarray(0, 4), raw.subarray(4)]), 64))).toEqual(raw);
+});
+
 it.each([
   ['a multi-call batch', [message('get_provider', { slug: 'example' }, 1), message('get_provider', { slug: 'example' }, 2)]],
   ['a single-item batch', [message('search_providers', { q: 'cloud' }, 1)]],
@@ -395,3 +424,86 @@ it('fails closed with 503 for resources/read when the KV deny list is unavailabl
   expect(upstream).not.toHaveBeenCalled();
   expect(error).toHaveBeenCalledWith('deny_list_unavailable');
 });
+
+it.each([
+  ['a single tools/call', message('get_provider', { slug: 'example' })],
+  ['a batch', [message('get_provider', { slug: 'example' }, 1)]],
+])('never runs a tool for %s prefixed with two UTF-8 byte order marks', async (_label, body) => {
+  const { send, quota } = setup(); upstream.mockClear();
+  const bom = new Uint8Array([0xef, 0xbb, 0xbf, 0xef, 0xbb, 0xbf]);
+  const json = new TextEncoder().encode(JSON.stringify(body));
+  const raw = new Uint8Array(bom.byteLength + json.byteLength);
+  raw.set(bom, 0);
+  raw.set(json, bom.byteLength);
+  const response = await send(new Request(`${origin}/mcp`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream',
+      'Mcp-Protocol-Version': '2025-11-25',
+      Host: 'mcp.comparethecloud.net',
+      'CF-Connecting-IP': '192.0.2.20',
+    },
+    body: raw,
+  }));
+  expect(response.status).toBe(400);
+  expect(upstream).not.toHaveBeenCalled();
+  expect(quota.getByName).not.toHaveBeenCalled();
+});
+
+it('forwards raw bytes without expanding invalid UTF-8 sequences past the 64 KiB cap', async () => {
+  const { send, quota } = setup(); upstream.mockClear();
+  // 40,000 invalid UTF-8 bytes (0x80) are under 64 KiB raw, but would expand to 120,000 bytes if re-encoded as U+FFFD.
+  const invalidUtf8 = new Uint8Array(40_000).fill(0x80);
+  const response = await send(new Request(`${origin}/mcp`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream',
+      'Mcp-Protocol-Version': '2025-11-25',
+      Host: 'mcp.comparethecloud.net',
+      'CF-Connecting-IP': '192.0.2.20',
+    },
+    body: invalidUtf8,
+  }));
+  expect(response.status).toBe(400);
+  expect(upstream).not.toHaveBeenCalled();
+  expect(quota.getByName).not.toHaveBeenCalled();
+});
+
+it('still meters a single tools/call and rejects a batch prefixed with a single UTF-8 byte order mark', async () => {
+  const { send, quota } = setup(); upstream.mockClear();
+  const singleBom = new Uint8Array([0xef, 0xbb, 0xbf]);
+  const encodeWithBom = (payload: Json) => {
+    const json = new TextEncoder().encode(JSON.stringify(payload));
+    const raw = new Uint8Array(singleBom.byteLength + json.byteLength);
+    raw.set(singleBom, 0);
+    raw.set(json, singleBom.byteLength);
+    return raw;
+  };
+  const headers = {
+    'Content-Type': 'application/json',
+    Accept: 'application/json, text/event-stream',
+    'Mcp-Protocol-Version': '2025-11-25',
+    Host: 'mcp.comparethecloud.net',
+    'CF-Connecting-IP': '192.0.2.20',
+  };
+  const callRes = await send(new Request(`${origin}/mcp`, {
+    method: 'POST', headers, body: encodeWithBom(message('get_provider', { slug: 'example' })),
+  }));
+  expect(callRes.status).toBe(200);
+  expect(quota.objects.get('ip:192.0.2.20')!.storage.data.get('state')).toMatchObject({ toolCalls: 1, providerProfiles: 1 });
+
+  upstream.mockClear();
+  const batchRes = await send(new Request(`${origin}/mcp`, {
+    method: 'POST', headers, body: encodeWithBom([message('get_provider', { slug: 'example' }, 1)]),
+  }));
+  expect(batchRes.status).toBe(400);
+  expect(await batchRes.json()).toEqual({
+    jsonrpc: '2.0',
+    id: null,
+    error: { code: -32600, message: 'Batch requests are not supported.' },
+  });
+  expect(upstream).not.toHaveBeenCalled();
+});
+
